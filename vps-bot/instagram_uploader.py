@@ -1,11 +1,26 @@
 import asyncio
 import logging
 import re
+import shutil
 from pathlib import Path
 
-from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError, async_playwright
+from playwright.async_api import (
+    BrowserContext,
+    Page,
+    Playwright,
+    TimeoutError as PlaywrightTimeoutError,
+    async_playwright,
+)
 
-from config import ERROR_SCREENSHOT_FILE, HEADLESS, UPLOAD_MODE, USER_AGENT
+from config import (
+    ERROR_SCREENSHOT_FILE,
+    HEADLESS,
+    LOGIN_SCREENSHOT_FILE,
+    PROFILE_DIR,
+    UPLOAD_MODE,
+    USE_PERSISTENT_PROFILE,
+    USER_AGENT,
+)
 from storage import load_cookies
 
 logger = logging.getLogger("tikgram.instagram")
@@ -15,9 +30,59 @@ CREATE_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
+CHROMIUM_ARGS = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-blink-features=AutomationControlled",
+    "--window-size=1480,900",
+]
 
-async def _dismiss_popups(page: Page) -> None:
+
+def has_saved_browser_profile() -> bool:
+    """Cek apakah folder profil Chromium permanen sudah memiliki sesi tersimpan."""
+    if not PROFILE_DIR.exists():
+        return False
+    markers = [
+        PROFILE_DIR / "Default" / "Cookies",
+        PROFILE_DIR / "Default" / "Network" / "Cookies",
+        PROFILE_DIR / "Default" / "Preferences",
+    ]
+    return any(m.exists() for m in markers)
+
+
+def clear_browser_profile() -> None:
+    """Hapus folder profil Chromium permanen (untuk logout / ganti akun)."""
+    if PROFILE_DIR.exists():
+        shutil.rmtree(PROFILE_DIR, ignore_errors=True)
+        logger.info("Profil browser Chromium dihapus: %s", PROFILE_DIR)
+
+
+def _clear_stale_singleton_lock() -> None:
+    """Bersihkan file lock sisa jika sebelumnya container/VPS restart mendadak."""
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        target = PROFILE_DIR / name
+        if target.exists() or target.is_symlink():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+
+async def _dismiss_popups(page: Page, save_login_info: bool = False) -> None:
     """Tutup popup umum Instagram (Save Info, Notifications, Cookie banner, Reels OK)."""
+    if save_login_info:
+        for label in ("Save info", "Save Info", "Simpan info"):
+            try:
+                btn = page.get_by_role("button", name=label, exact=True).first
+                if await btn.is_visible(timeout=1000):
+                    await btn.click()
+                    await page.wait_for_timeout(600)
+                    break
+            except Exception:
+                continue
+
     labels = [
         "Not now",
         "Not Now",
@@ -49,6 +114,305 @@ async def _click_first_visible(page: Page, selectors: list[str], timeout_ms: int
         except Exception:
             continue
     return False
+
+
+async def _is_logged_in_page(page: Page) -> bool:
+    """Return True jika halaman saat ini sudah login (bukan halaman login/2FA/challenge)."""
+    url = (page.url or "").lower()
+    if any(part in url for part in ("/accounts/login", "/challenge", "/two_factor", "/auth_platform")):
+        return False
+    try:
+        if await page.locator('input[name="username"]').first.is_visible(timeout=1200):
+            return False
+    except Exception:
+        pass
+    try:
+        if await page.locator('input[name="password"]').first.is_visible(timeout=800):
+            return False
+    except Exception:
+        pass
+    # Pastikan elemen navigasi Instagram sudah muncul
+    for sel in (
+        'svg[aria-label="Home"]',
+        'svg[aria-label="Beranda"]',
+        'svg[aria-label="Post"]',
+        'svg[aria-label="New post"]',
+        'svg[aria-label="Create"]',
+        'a[href="/"]',
+    ):
+        try:
+            if await page.locator(sel).first.is_visible(timeout=1200):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _find_code_input(page: Page):
+    selectors = [
+        'input[name="verificationCode"]',
+        'input[name="security_code"]',
+        'input[autocomplete="one-time-code"]',
+        'input[aria-label*="code" i]',
+        'input[aria-label*="kode" i]',
+        'input[placeholder*="code" i]',
+        'input[placeholder*="kode" i]',
+        'input[type="tel"]',
+        'input[type="number"]',
+    ]
+    for sel in selectors:
+        loc = page.locator(sel).first
+        try:
+            if await loc.is_visible(timeout=800):
+                return loc
+        except Exception:
+            continue
+    return None
+
+
+async def _read_login_error_text(page: Page) -> str:
+    selectors = [
+        '[role="alert"]',
+        '#slfErrorAlert',
+        'p[data-testid="login-error-message"]',
+    ]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.is_visible(timeout=600):
+                txt = (await loc.inner_text()).strip()
+                if txt:
+                    return txt[:250]
+        except Exception:
+            continue
+    return ""
+
+
+async def _save_login_screenshot(page: Page) -> Path | None:
+    try:
+        LOGIN_SCREENSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        await page.screenshot(path=str(LOGIN_SCREENSHOT_FILE), full_page=False)
+        return LOGIN_SCREENSHOT_FILE
+    except Exception as exc:
+        logger.warning("Gagal menyimpan screenshot login: %s", exc)
+        return None
+
+
+class BrowserLoginSession:
+    """Sesi login interaktif Instagram langsung di Chromium Playwright (tersimpan di data/ig_profile)."""
+
+    def __init__(self) -> None:
+        self._pw: Playwright | None = None
+        self._context: BrowserContext | None = None
+        self._page: Page | None = None
+        self.active = False
+
+    async def start(self) -> tuple[str, str, Path | None]:
+        PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        _clear_stale_singleton_lock()
+
+        self._pw = await async_playwright().start()
+        self._context = await self._pw.chromium.launch_persistent_context(
+            user_data_dir=str(PROFILE_DIR),
+            headless=HEADLESS,
+            viewport={"width": 1480, "height": 900},
+            user_agent=USER_AGENT,
+            locale="en-US",
+            args=CHROMIUM_ARGS,
+        )
+        self._page = (
+            self._context.pages[0] if self._context.pages else await self._context.new_page()
+        )
+        self._page.set_default_timeout(20000)
+        self.active = True
+
+        # Cek apakah profil permanen sudah login
+        await self._page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=60000)
+        await self._page.wait_for_timeout(4000)
+        await _dismiss_popups(self._page)
+
+        if await _is_logged_in_page(self._page):
+            shot = await _save_login_screenshot(self._page)
+            return (
+                "logged_in",
+                "Profil browser sudah dalam keadaan login! Sesi siap digunakan untuk /run.",
+                shot,
+            )
+
+        # Buka halaman login Instagram
+        await self._page.goto(
+            "https://www.instagram.com/accounts/login/",
+            wait_until="domcontentloaded",
+            timeout=60000,
+        )
+        await self._page.wait_for_timeout(3500)
+        await _dismiss_popups(self._page)
+
+        shot = await _save_login_screenshot(self._page)
+        return (
+            "need_username",
+            "Browser Chromium terbuka di halaman login Instagram.\nKirimkan Username / Email Instagram Anda sekarang.",
+            shot,
+        )
+
+    async def enter_username(self, username: str) -> tuple[bool, str, Path | None]:
+        if not self._page:
+            return False, "Sesi login tidak aktif. Jalankan /login ulang.", None
+        try:
+            user_input = self._page.locator('input[name="username"]').first
+            await user_input.wait_for(state="visible", timeout=10000)
+            await user_input.click()
+            await user_input.fill(username.strip())
+            await self._page.wait_for_timeout(400)
+            shot = await _save_login_screenshot(self._page)
+            return (
+                True,
+                "Username terisi.\nSekarang kirimkan Password Instagram Anda.\n(Pesan password akan langsung dihapus dari chat setelah diterima dan tidak disimpan ke log.)",
+                shot,
+            )
+        except Exception as exc:
+            shot = await _save_login_screenshot(self._page)
+            return False, f"Kolom username tidak ditemukan: {exc}", shot
+
+    async def _evaluate_after_auth(self) -> tuple[str, str, Path | None]:
+        assert self._page is not None
+        page = self._page
+        await _dismiss_popups(page, save_login_info=True)
+
+        if await _is_logged_in_page(page):
+            await page.wait_for_timeout(1500)
+            shot = await _save_login_screenshot(page)
+            return (
+                "logged_in",
+                "Login browser berhasil! Sesi tersimpan permanen di data/ig_profile/.\nSekarang Anda bisa langsung menjalankan /run.",
+                shot,
+            )
+
+        code_input = await _find_code_input(page)
+        if code_input is not None:
+            shot = await _save_login_screenshot(page)
+            return (
+                "need_code",
+                "Instagram meminta kode verifikasi / 2FA.\nKirimkan kode angka tersebut sekarang, atau ketik /cek jika sudah menyetujui di HP.",
+                shot,
+            )
+
+        url = (page.url or "").lower()
+        if any(k in url for k in ("/challenge", "/two_factor", "/auth_platform", "checkpoint")):
+            shot = await _save_login_screenshot(page)
+            return (
+                "pending_challenge",
+                "Instagram menampilkan layar verifikasi / konfirmasi keamanan.\nSelesaikan di aplikasi Instagram HP Anda, lalu ketik /cek untuk mengambil screenshot terbaru (atau kirim kode jika diminta).",
+                shot,
+            )
+
+        err_text = await _read_login_error_text(page)
+        shot = await _save_login_screenshot(page)
+        if err_text:
+            return (
+                "error",
+                f"Login belum berhasil: {err_text}\nKetik /login untuk mencoba ulang atau /cancel.",
+                shot,
+            )
+
+        return (
+            "pending_challenge",
+            "Status login belum pasti. Cek screenshot di atas.\nJika diminta kode, kirim kodenya; jika disetujui di HP, ketik /cek; atau ketik /cancel untuk keluar.",
+            shot,
+        )
+
+    async def submit_password(self, password: str) -> tuple[str, str, Path | None]:
+        if not self._page:
+            return "error", "Sesi login tidak aktif. Jalankan /login ulang.", None
+        page = self._page
+        try:
+            pw_input = page.locator('input[name="password"]').first
+            await pw_input.wait_for(state="visible", timeout=10000)
+            await pw_input.click()
+            await pw_input.fill(password)
+            await page.wait_for_timeout(400)
+
+            clicked = await _click_first_visible(
+                page,
+                [
+                    'button[type="submit"]',
+                    'div[role="button"]:text-is("Log in")',
+                    'div[role="button"]:text-is("Masuk")',
+                    'button:has-text("Log in")',
+                    'button:has-text("Masuk")',
+                ],
+                timeout_ms=5000,
+            )
+            if not clicked:
+                await pw_input.press("Enter")
+
+            await page.wait_for_timeout(6000)
+            return await self._evaluate_after_auth()
+        except Exception as exc:
+            shot = await _save_login_screenshot(page)
+            return "error", f"Gagal mengisi password / menekan login: {exc}", shot
+
+    async def submit_code(self, code: str) -> tuple[str, str, Path | None]:
+        if not self._page:
+            return "error", "Sesi login tidak aktif. Jalankan /login ulang.", None
+        page = self._page
+        try:
+            code_input = await _find_code_input(page)
+            if code_input is None:
+                shot = await _save_login_screenshot(page)
+                return (
+                    "pending_challenge",
+                    "Kolom kode tidak ditemukan saat ini. Lihat screenshot dan ketik /cek untuk memperbarui layar.",
+                    shot,
+                )
+            await code_input.click()
+            await code_input.fill(code.strip())
+            await page.wait_for_timeout(400)
+
+            clicked = await _click_first_visible(
+                page,
+                [
+                    'button:has-text("Confirm")',
+                    'button:has-text("Konfirmasi")',
+                    'button:has-text("Continue")',
+                    'button:has-text("Lanjutkan")',
+                    'button:has-text("Submit")',
+                    'button:has-text("Kirim")',
+                    'button[type="submit"]',
+                ],
+                timeout_ms=4000,
+            )
+            if not clicked:
+                await code_input.press("Enter")
+
+            await page.wait_for_timeout(6000)
+            return await self._evaluate_after_auth()
+        except Exception as exc:
+            shot = await _save_login_screenshot(page)
+            return "error", f"Gagal mengirim kode verifikasi: {exc}", shot
+
+    async def check_status(self) -> tuple[str, str, Path | None]:
+        if not self._page:
+            return "error", "Tidak ada sesi login aktif.", None
+        await self._page.wait_for_timeout(1500)
+        return await self._evaluate_after_auth()
+
+    async def close(self) -> None:
+        self.active = False
+        try:
+            if self._context:
+                await self._context.close()
+        except Exception:
+            pass
+        try:
+            if self._pw:
+                await self._pw.stop()
+        except Exception:
+            pass
+        self._context = None
+        self._page = None
+        self._pw = None
+        logger.info("Sesi login browser ditutup dengan aman.")
 
 
 async def _is_upload_modal_open(page: Page) -> bool:
@@ -127,11 +491,10 @@ async def _dump_nav_labels(page: Page) -> str:
 
 
 async def _open_create_dialog(page: Page) -> None:
-    """Cari dan klik tombol Create / New post pada berbagai variasi UI Instagram Web (termasuk UI 2026 Creator)."""
+    """Cari dan klik tombol Post / Create / New post pada berbagai variasi UI Instagram Web."""
     if await _is_upload_ui_visible(page):
         return
 
-    # 1. Selector eksplisit (prioritaskan 'Post' dari UI Instagram Creator 2026)
     explicit_selectors = [
         'a:has(svg[aria-label="Post"])',
         'div[role="button"]:has(svg[aria-label="Post"])',
@@ -177,27 +540,25 @@ async def _open_create_dialog(page: Page) -> None:
         except Exception:
             continue
 
-    # 2. Role-based accessible name regex
     for role in ("link", "button"):
         try:
             loc = page.get_by_role(role, name=CREATE_NAME_RE).first
             if await loc.is_visible(timeout=1200):
                 await loc.click()
-                await page.wait_for_timeout(1200)
+                await page.wait_for_timeout(1800)
                 if await _is_upload_ui_visible(page):
-                    logger.info("Tombol Create ditemukan lewat role=%s", role)
+                    logger.info("Tombol Create/Post ditemukan lewat role=%s", role)
                     return
         except Exception:
             continue
 
-    # 3. SVG <title> match di sidebar kiri
     try:
         clicked_title = await page.evaluate(
             """() => {
                 const titles = Array.from(document.querySelectorAll('svg title'));
                 for (const t of titles) {
                     const txt = (t.textContent || '').trim().toLowerCase();
-                    if (['create', 'new post', 'create post', 'buat', 'postingan baru'].includes(txt)) {
+                    if (['post', 'create', 'new post', 'create post', 'buat', 'postingan baru'].includes(txt)) {
                         const target = t.closest('a, button, div[role="button"], span');
                         if (target) {
                             target.click();
@@ -209,14 +570,13 @@ async def _open_create_dialog(page: Page) -> None:
             }"""
         )
         if clicked_title:
-            await page.wait_for_timeout(1200)
+            await page.wait_for_timeout(1800)
             if await _is_upload_ui_visible(page):
-                logger.info("Tombol Create ditemukan lewat SVG title: %s", clicked_title)
+                logger.info("Tombol Create/Post ditemukan lewat SVG title: %s", clicked_title)
                 return
     except Exception:
         pass
 
-    # 4. Fallback struktur UI Instagram 2026 Creator (ikon tepat di bawah avatar profil pada rail kiri)
     try:
         coords = await page.evaluate(
             """() => {
@@ -224,13 +584,11 @@ async def _open_create_dialog(page: Page) -> None:
                     .map((el) => ({ el, rect: el.getBoundingClientRect() }))
                     .filter(({ rect }) => rect.width >= 20 && rect.height >= 20 && rect.left < 240 && rect.top > 80);
 
-                // Cari posisi Y avatar profil (biasanya berisi img di area tengah rail kiri)
                 const avatarItem = clickables.find(({ el, rect }) =>
                     rect.top > 220 && rect.top < 620 && el.querySelector('img')
                 );
                 if (!avatarItem) return null;
 
-                // Cari tombol ikon pertama DI BAWAH avatar profil (dengan jarak >= 35px, bukan hamburger menu paling bawah)
                 const candidates = clickables
                     .filter(({ rect }) => rect.top > avatarItem.rect.bottom + 10 && rect.top < window.innerHeight - 90)
                     .sort((a, b) => a.rect.top - b.rect.top);
@@ -258,14 +616,16 @@ async def _open_create_dialog(page: Page) -> None:
 
 
 async def _assert_logged_in(page: Page) -> None:
-    if "/accounts/login" in page.url or "/challenge" in page.url:
+    if "/accounts/login" in page.url or "/challenge" in page.url or "/two_factor" in page.url:
         raise RuntimeError(
-            "Cookies Instagram tidak valid atau terkena checkpoint login. Export ulang cookies terbaru."
+            "Sesi Instagram belum login atau terkena checkpoint. Gunakan /login (browser) atau /setcookies di Telegram."
         )
     login_input = page.locator('input[name="username"]').first
     try:
         if await login_input.is_visible(timeout=2000):
-            raise RuntimeError("Instagram meminta login ulang. Perbarui cookies melalui /setcookies.")
+            raise RuntimeError(
+                "Instagram meminta login ulang. Jalankan /login di Telegram atau perbarui cookies melalui /setcookies."
+            )
     except PlaywrightTimeoutError:
         pass
 
@@ -289,7 +649,6 @@ async def _attach_video_file(page: Page, video_path: Path) -> None:
     except Exception:
         pass
 
-    # Fallback: klik tombol "Select from computer" / "Pilih dari komputer"
     for label in ("Select from computer", "Pilih dari komputer", "Select From Computer"):
         try:
             btn = page.get_by_role("button", name=label).first
@@ -307,43 +666,62 @@ async def _attach_video_file(page: Page, video_path: Path) -> None:
 
 
 async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
-    """Upload 1 file video ke Instagram menggunakan Chromium Playwright & login cookies."""
+    """Upload 1 file video ke Instagram memakai profil browser Chromium permanen (atau fallback cookies)."""
     if not video_path.exists():
         raise FileNotFoundError(f"Video tidak ditemukan: {video_path}")
 
     cookies = load_cookies()
-    if not cookies:
-        raise RuntimeError("Cookies Instagram belum diatur. Gunakan perintah /setcookies di Telegram.")
+    use_profile = USE_PERSISTENT_PROFILE
+    if not use_profile and not cookies:
+        raise RuntimeError(
+            "Belum ada sesi Instagram. Jalankan /login (browser langsung) atau /setcookies di Telegram."
+        )
 
-    logger.info("Membuka Chromium Playwright untuk upload %s ...", video_path.name)
+    logger.info(
+        "Membuka Chromium Playwright (%s) untuk upload %s ...",
+        "profil permanen" if use_profile else "cookies",
+        video_path.name,
+    )
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=HEADLESS,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-blink-features=AutomationControlled",
-                "--window-size=1480,900",
-            ],
-        )
-
-        # Viewport 1480px agar sidebar kiri Instagram melebar & menampilkan label teks "Create"
-        context = await browser.new_context(
-            viewport={"width": 1480, "height": 900},
-            user_agent=USER_AGENT,
-            locale="en-US",
-        )
-
-        try:
+        browser = None
+        if use_profile:
+            PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            _clear_stale_singleton_lock()
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR),
+                headless=HEADLESS,
+                viewport={"width": 1480, "height": 900},
+                user_agent=USER_AGENT,
+                locale="en-US",
+                args=CHROMIUM_ARGS,
+            )
+            page = context.pages[0] if context.pages else await context.new_page()
+            # Jika profil baru belum punya sesi tetapi cookies tersedia, muat cookies ke konteks
+            if not has_saved_browser_profile() and cookies:
+                await context.add_cookies(cookies)
+        else:
+            browser = await p.chromium.launch(headless=HEADLESS, args=CHROMIUM_ARGS)
+            context = await browser.new_context(
+                viewport={"width": 1480, "height": 900},
+                user_agent=USER_AGENT,
+                locale="en-US",
+            )
             await context.add_cookies(cookies)
             page = await context.new_page()
-            page.set_default_timeout(20000)
 
+        try:
+            page.set_default_timeout(20000)
             await page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(4500)
+
+            # Fallback otomatis: jika profil permanen belum login namun ig_cookies.json tersedia
+            if use_profile and cookies and not await _is_logged_in_page(page):
+                logger.info("Profil browser belum login, mencoba fallback ig_cookies.json ...")
+                await context.add_cookies(cookies)
+                await page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=60000)
+                await page.wait_for_timeout(4000)
+
             await _assert_logged_in(page)
             await _dismiss_popups(page)
 
@@ -351,7 +729,6 @@ async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
             await _open_create_dialog(page)
             await page.wait_for_timeout(1500)
 
-            # Jika yang terbuka baru menu dropdown (bukan modal upload), klik menuitem Post
             if not await _is_upload_modal_open(page):
                 await _click_first_visible(
                     page,
@@ -368,8 +745,6 @@ async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
             # 2. Attach file video MP4
             await _attach_video_file(page, video_path)
             await page.wait_for_timeout(4500)
-
-            # Tutup popup "Video posts are now shared as reels"
             await _dismiss_popups(page)
 
             if UPLOAD_MODE == "reels_or_post":
@@ -487,9 +862,9 @@ async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
 
             logger.info("Video berhasil terupload ke Instagram!")
         except Exception:
-            if "page" in locals():
-                await _save_error_screenshot(page)
+            await _save_error_screenshot(page)
             raise
         finally:
             await context.close()
-            await browser.close()
+            if browser is not None:
+                await browser.close()

@@ -24,6 +24,9 @@ function nowTime(): string {
 
 const COMMAND_DOCS = [
   { cmd: '/start', desc: 'Tampilkan menu utama dan tombol kontrol inline' },
+  { cmd: '/login', desc: 'Login Instagram langsung di Chromium dengan screenshot per tahap' },
+  { cmd: '/cek', desc: 'Ambil screenshot terbaru dari sesi /login yang sedang terbuka' },
+  { cmd: '/logout confirm', desc: 'Hapus profil browser tersimpan (data/ig_profile/)' },
   { cmd: '/setcookies', desc: 'Input cookies Instagram via teks JSON atau file .json / .txt' },
   { cmd: '/setprofile <url>', desc: 'Atur link profile TikTok target' },
   { cmd: '/setcaption <teks>', desc: 'Ubah caption upload (default #fyp #viral #hijab)' },

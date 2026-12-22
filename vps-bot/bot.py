@@ -29,7 +29,12 @@ from config import (
     TELEGRAM_BOT_TOKEN,
     setup_logging,
 )
-from instagram_uploader import upload_video_to_instagram
+from instagram_uploader import (
+    BrowserLoginSession,
+    clear_browser_profile,
+    has_saved_browser_profile,
+    upload_video_to_instagram,
+)
 from storage import (
     clear_temp_videos,
     get_disk_summary,
@@ -63,6 +68,10 @@ runtime_info: dict[str, Any] = {
 }
 
 pending_input: dict[int, str] = {}
+login_session: BrowserLoginSession | None = None
+login_owner_id: int | None = None
+login_timeout_task: asyncio.Task[None] | None = None
+LOGIN_IDLE_TIMEOUT = 300
 
 
 def is_authorized(update: Update) -> bool:
@@ -99,12 +108,12 @@ def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("Login Browser", callback_data="act_login"),
                 InlineKeyboardButton("Input Cookies", callback_data="act_cookies"),
-                InlineKeyboardButton("Link TikTok", callback_data="act_profile"),
             ],
             [
+                InlineKeyboardButton("Link TikTok", callback_data="act_profile"),
                 InlineKeyboardButton("Scan Video", callback_data="act_scan"),
-                InlineKeyboardButton("Ubah Caption", callback_data="act_caption"),
             ],
             [
                 InlineKeyboardButton("Start Loop", callback_data="act_run"),
@@ -115,7 +124,11 @@ def main_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("Error Logs", callback_data="act_errors"),
             ],
             [
+                InlineKeyboardButton("Ubah Caption", callback_data="act_caption"),
                 InlineKeyboardButton("Watermark", callback_data="act_watermark"),
+            ],
+            [
+                InlineKeyboardButton("Cek Layar Login", callback_data="act_cek"),
                 InlineKeyboardButton("Log Aktivitas", callback_data="act_logs"),
             ],
         ]
@@ -126,6 +139,7 @@ def format_report_text() -> str:
     state = load_state()
     disk = get_disk_summary()
     cookies_ready = "Tersedia" if COOKIES_FILE.exists() else "Belum diatur"
+    profile_ready = "Tersedia" if has_saved_browser_profile() else "Belum login"
     status_label = "Berjalan" if runtime_info["running"] else "Berhenti"
     uploaded_count = len(state.get("uploaded_ids", []))
     total_scan = int(state.get("last_scan_total", 0))
@@ -139,7 +153,8 @@ def format_report_text() -> str:
     return (
         "<b>Report TikGram VPS Bot</b>\n"
         f"Status: <b>{status_label}</b> ({html.escape(str(runtime_info['phase']))})\n"
-        f"Cookies IG: {cookies_ready}\n"
+        f"Profil Browser: {profile_ready}\n"
+        f"Cookies IG (cadangan): {cookies_ready}\n"
         f"Profile TikTok: {html.escape(str(state.get('tiktok_profile_url') or '-'))}\n"
         f"Caption: <code>{html.escape(str(state.get('caption')))}</code>\n"
         f"Watermark: <code>{wm_label}</code>\n"
@@ -169,6 +184,56 @@ async def send_error_screenshot_if_any(app: Application, chat_id: int, caption: 
             await app.bot.send_photo(chat_id=chat_id, photo=photo, caption=caption[:900])
     except Exception as exc:
         logger.warning("Gagal kirim screenshot error: %s", exc)
+
+
+async def send_login_screenshot(
+    app: Application, chat_id: int, shot_path: Path | None, caption: str
+) -> None:
+    if shot_path and shot_path.exists():
+        try:
+            with shot_path.open("rb") as photo:
+                await app.bot.send_photo(chat_id=chat_id, photo=photo, caption=caption[:950])
+            return
+        except Exception as exc:
+            logger.warning("Gagal kirim screenshot login: %s", exc)
+    await send_status_message(app, chat_id, html.escape(caption))
+
+
+async def close_login_session() -> None:
+    global login_session, login_owner_id, login_timeout_task
+    if login_timeout_task and not login_timeout_task.done():
+        login_timeout_task.cancel()
+    login_timeout_task = None
+    if login_owner_id is not None:
+        mode = pending_input.get(login_owner_id)
+        if mode in ("login_username", "login_password", "login_code"):
+            pending_input.pop(login_owner_id, None)
+    session = login_session
+    login_session = None
+    login_owner_id = None
+    if session is not None:
+        await session.close()
+
+
+async def _schedule_login_timeout(app: Application, chat_id: int) -> None:
+    global login_timeout_task
+    if login_timeout_task and not login_timeout_task.done():
+        login_timeout_task.cancel()
+
+    async def _worker() -> None:
+        try:
+            await asyncio.sleep(LOGIN_IDLE_TIMEOUT)
+            if login_session is not None:
+                await close_login_session()
+                await send_status_message(
+                    app,
+                    chat_id,
+                    "Sesi /login ditutup otomatis setelah 5 menit tidak aktif untuk menghemat RAM VPS.",
+                )
+        except asyncio.CancelledError:
+            pass
+
+    login_timeout_task = asyncio.create_task(_worker())
 
 
 async def run_automation_loop(app: Application, chat_id: int) -> None:
@@ -336,7 +401,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "<b>TikGram VPS Bot</b>\n"
         "Alur otomatis: Scan TikTok → Download 1 video → Upload IG (Playwright + Cookies) → Hapus video → Loop.\n\n"
         "Pilih tombol di bawah atau ketik perintah:\n"
-        "/setcookies · /setprofile · /setcaption · /setwatermark · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
+        "/login · /cek · /logout · /setcookies · /setprofile · /setcaption · /setwatermark · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
         reply_markup=main_keyboard(),
     )
 
@@ -358,6 +423,90 @@ async def cmd_setcookies(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "• Paste teks <b>JSON</b> (Cookie-Editor / EditThisCookie), atau\n"
         "• Upload file <code>.json</code> / <code>.txt</code> (format Netscape).\n"
         "Ketik /cancel untuk membatalkan."
+    )
+
+
+async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global login_session, login_owner_id
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    chat_id = update.effective_chat.id
+    uid = update.effective_user.id
+
+    if runtime_info["running"]:
+        await context.bot.send_message(
+            chat_id,
+            "Bot upload sedang berjalan. Jalankan /stop dulu sebelum membuka sesi /login.",
+        )
+        return
+
+    await close_login_session()
+    await context.bot.send_message(
+        chat_id,
+        "Membuka browser Chromium di VPS untuk login Instagram... Mohon tunggu beberapa detik.",
+    )
+
+    session = BrowserLoginSession()
+    try:
+        state, msg, shot = await session.start()
+    except Exception as exc:
+        await session.close()
+        logger.error("Gagal membuka browser login: %s", exc)
+        await context.bot.send_message(chat_id, f"Gagal membuka browser login: {exc}")
+        return
+
+    if state == "logged_in":
+        await send_login_screenshot(context.application, chat_id, shot, msg)
+        await session.close()
+        return
+
+    login_session = session
+    login_owner_id = uid
+    pending_input[uid] = "login_username"
+    await _schedule_login_timeout(context.application, chat_id)
+    await send_login_screenshot(context.application, chat_id, shot, msg)
+
+
+async def cmd_cek(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    chat_id = update.effective_chat.id
+    if login_session is None:
+        await context.bot.send_message(
+            chat_id,
+            "Tidak ada sesi /login aktif. Gunakan /login untuk membuka browser Instagram.",
+        )
+        return
+
+    state, msg, shot = await login_session.check_status()
+    await send_login_screenshot(context.application, chat_id, shot, msg)
+    if state == "logged_in":
+        await close_login_session()
+    elif state == "need_code" and update.effective_user:
+        pending_input[update.effective_user.id] = "login_code"
+        await _schedule_login_timeout(context.application, chat_id)
+    else:
+        await _schedule_login_timeout(context.application, chat_id)
+
+
+async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    if runtime_info["running"]:
+        await update.message.reply_text("Hentikan loop (/stop) dulu sebelum menghapus profil browser.")
+        return
+    if context.args and context.args[0].lower() == "confirm":
+        await close_login_session()
+        clear_browser_profile()
+        await update.message.reply_html(
+            "Profil browser <code>data/ig_profile/</code> berhasil dihapus. Gunakan /login untuk login ulang."
+        )
+        return
+    await update.message.reply_html(
+        "Untuk menghapus sesi login browser Chromium tersimpan, ketik:\n<code>/logout confirm</code>"
     )
 
 
@@ -471,8 +620,17 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if runtime_info["running"]:
         await context.bot.send_message(chat_id, "Bot sedang berjalan. Gunakan /stop untuk menghentikan.")
         return
-    if not COOKIES_FILE.exists():
-        await context.bot.send_message(chat_id, "Cookies Instagram belum ada. Kirim dulu lewat /setcookies.")
+    if login_session is not None:
+        await context.bot.send_message(
+            chat_id,
+            "Sesi /login browser masih terbuka. Selesaikan login atau ketik /cancel dulu sebelum menjalankan /run.",
+        )
+        return
+    if not has_saved_browser_profile() and not COOKIES_FILE.exists():
+        await context.bot.send_message(
+            chat_id,
+            "Belum ada sesi Instagram. Jalankan /login (browser langsung) atau /setcookies dulu.",
+        )
         return
     state = load_state()
     if not state.get("tiktok_profile_url"):
@@ -543,6 +701,10 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user:
         pending_input.pop(update.effective_user.id, None)
+    if login_session is not None:
+        await close_login_session()
+        await update.message.reply_text("Input dibatalkan dan browser /login ditutup.")
+        return
     await update.message.reply_text("Input dibatalkan.")
 
 
@@ -555,7 +717,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     action = query.data
     uid = update.effective_user.id
 
-    if action == "act_cookies":
+    if action == "act_login":
+        await cmd_login(update, context)
+    elif action == "act_cek":
+        await cmd_cek(update, context)
+    elif action == "act_cookies":
         pending_input[uid] = "cookies"
         await query.message.reply_html(
             "Silakan paste teks cookies JSON / Netscape atau upload file <code>.json</code> / <code>.txt</code>."
@@ -594,6 +760,62 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     text = update.message.text.strip()
+    chat_id = update.effective_chat.id
+
+    if mode == "login_username":
+        if login_session is None:
+            pending_input.pop(uid, None)
+            await update.message.reply_text("Sesi /login sudah ditutup. Jalankan /login ulang.")
+            return
+        ok, msg, shot = await login_session.enter_username(text)
+        await _schedule_login_timeout(context.application, chat_id)
+        if ok:
+            pending_input[uid] = "login_password"
+        await send_login_screenshot(context.application, chat_id, shot, msg)
+        return
+
+    if mode == "login_password":
+        # Hapus pesan password dari chat Telegram demi keamanan & jangan pernah dicatat ke log
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        if login_session is None:
+            pending_input.pop(uid, None)
+            await context.bot.send_message(chat_id, "Sesi /login sudah ditutup. Jalankan /login ulang.")
+            return
+        await context.bot.send_message(chat_id, "Password diterima (pesan dihapus). Mengirim login ke Instagram...")
+        state, msg, shot = await login_session.submit_password(text)
+        await send_login_screenshot(context.application, chat_id, shot, msg)
+        if state == "logged_in":
+            await close_login_session()
+        elif state == "need_code":
+            pending_input[uid] = "login_code"
+            await _schedule_login_timeout(context.application, chat_id)
+        elif state == "pending_challenge":
+            pending_input[uid] = "login_code"
+            await _schedule_login_timeout(context.application, chat_id)
+        else:
+            await close_login_session()
+        return
+
+    if mode == "login_code":
+        if login_session is None:
+            pending_input.pop(uid, None)
+            await update.message.reply_text("Sesi /login sudah ditutup. Jalankan /login ulang.")
+            return
+        await context.bot.send_message(chat_id, "Mengirim kode verifikasi ke Instagram...")
+        state, msg, shot = await login_session.submit_code(text)
+        await send_login_screenshot(context.application, chat_id, shot, msg)
+        if state == "logged_in":
+            await close_login_session()
+        elif state in ("need_code", "pending_challenge"):
+            pending_input[uid] = "login_code"
+            await _schedule_login_timeout(context.application, chat_id)
+        else:
+            await close_login_session()
+        return
+
     if mode == "cookies":
         ok, msg, count = parse_and_save_cookies(text)
         pending_input.pop(uid, None)
@@ -653,6 +875,9 @@ def main() -> None:
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("login", cmd_login))
+    app.add_handler(CommandHandler("cek", cmd_cek))
+    app.add_handler(CommandHandler("logout", cmd_logout))
     app.add_handler(CommandHandler("setcookies", cmd_setcookies))
     app.add_handler(CommandHandler("setprofile", cmd_setprofile))
     app.add_handler(CommandHandler("setcaption", cmd_setcaption))

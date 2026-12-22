@@ -64,6 +64,7 @@ DELAY_SECONDS="${Math.max(10, Math.min(3600, Math.floor(config.delaySeconds || 6
 MAX_RETRIES="${Math.max(1, Math.min(5, Math.floor(config.maxRetries || 2)))}"
 MAX_VIDEOS_PER_RUN="${Math.max(0, Math.min(1000, Math.floor(config.maxVideosPerRun || 0)))}"
 HEADLESS="${config.headless ? 'true' : 'false'}"
+USE_PERSISTENT_PROFILE="true"
 AUTO_DELETE_AFTER_UPLOAD="${config.autoDelete ? 'true' : 'false'}"
 UPLOAD_MODE="${config.uploadMode === 'post_only' ? 'post_only' : 'reels_or_post'}"
 SEND_ERROR_SCREENSHOT="${config.includeErrorScreenshot ? 'true' : 'false'}"
