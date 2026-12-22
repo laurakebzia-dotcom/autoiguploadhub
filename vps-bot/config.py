@@ -15,10 +15,12 @@ for folder in (DATA_DIR, TEMP_DIR, LOGS_DIR):
     folder.mkdir(parents=True, exist_ok=True)
 
 COOKIES_FILE = DATA_DIR / "ig_cookies.json"
+PROFILE_DIR = DATA_DIR / "ig_profile"
 STATE_FILE = DATA_DIR / "state.json"
 BOT_LOG_FILE = LOGS_DIR / "bot.log"
 ERROR_LOG_FILE = LOGS_DIR / "errors.log"
 ERROR_SCREENSHOT_FILE = LOGS_DIR / "last_error.png"
+LOGIN_SCREENSHOT_FILE = LOGS_DIR / "login_step.png"
 
 
 def _parse_bool(name: str, default: bool) -> bool:
