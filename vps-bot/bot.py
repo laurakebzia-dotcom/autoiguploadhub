@@ -52,6 +52,7 @@ from tiktok_service import (
     scan_profile_videos,
     validate_tiktok_profile_url,
 )
+from vnc_manager import VncBrowserSession
 
 logger = setup_logging()
 
@@ -72,6 +73,8 @@ login_session: BrowserLoginSession | None = None
 login_owner_id: int | None = None
 login_timeout_task: asyncio.Task[None] | None = None
 LOGIN_IDLE_TIMEOUT = 300
+vnc_session: VncBrowserSession | None = None
+vnc_timeout_task: asyncio.Task[None] | None = None
 
 
 def is_authorized(update: Update) -> bool:
@@ -108,6 +111,10 @@ def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("Buka VNC Browser", callback_data="act_vnc"),
+                InlineKeyboardButton("Tutup VNC", callback_data="act_stopvnc"),
+            ],
+            [
                 InlineKeyboardButton("Login Browser", callback_data="act_login"),
                 InlineKeyboardButton("Input Cookies", callback_data="act_cookies"),
             ],
@@ -140,6 +147,7 @@ def format_report_text() -> str:
     disk = get_disk_summary()
     cookies_ready = "Tersedia" if COOKIES_FILE.exists() else "Belum diatur"
     profile_ready = "Tersedia" if has_saved_browser_profile() else "Belum login"
+    vnc_label = "Aktif" if (vnc_session is not None and vnc_session.active) else "Mati"
     status_label = "Berjalan" if runtime_info["running"] else "Berhenti"
     uploaded_count = len(state.get("uploaded_ids", []))
     total_scan = int(state.get("last_scan_total", 0))
@@ -154,6 +162,7 @@ def format_report_text() -> str:
         "<b>Report TikGram VPS Bot</b>\n"
         f"Status: <b>{status_label}</b> ({html.escape(str(runtime_info['phase']))})\n"
         f"Profil Browser: {profile_ready}\n"
+        f"VNC Browser: {vnc_label}\n"
         f"Cookies IG (cadangan): {cookies_ready}\n"
         f"Profile TikTok: {html.escape(str(state.get('tiktok_profile_url') or '-'))}\n"
         f"Caption: <code>{html.escape(str(state.get('caption')))}</code>\n"
@@ -234,6 +243,40 @@ async def _schedule_login_timeout(app: Application, chat_id: int) -> None:
             pass
 
     login_timeout_task = asyncio.create_task(_worker())
+
+
+async def close_vnc_session() -> bool:
+    global vnc_session, vnc_timeout_task
+    if vnc_timeout_task and not vnc_timeout_task.done():
+        vnc_timeout_task.cancel()
+    vnc_timeout_task = None
+    session = vnc_session
+    vnc_session = None
+    if session is None:
+        return False
+    await session.stop()
+    return True
+
+
+async def _schedule_vnc_timeout(app: Application, chat_id: int, seconds: int) -> None:
+    global vnc_timeout_task
+    if vnc_timeout_task and not vnc_timeout_task.done():
+        vnc_timeout_task.cancel()
+
+    async def _worker() -> None:
+        try:
+            await asyncio.sleep(seconds)
+            if vnc_session is not None:
+                await close_vnc_session()
+                await send_status_message(
+                    app,
+                    chat_id,
+                    "Sesi VNC ditutup otomatis setelah batas waktu habis untuk menjaga RAM dan keamanan VPS. Profil login sudah tersimpan.",
+                )
+        except asyncio.CancelledError:
+            pass
+
+    vnc_timeout_task = asyncio.create_task(_worker())
 
 
 async def run_automation_loop(app: Application, chat_id: int) -> None:
@@ -401,7 +444,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "<b>TikGram VPS Bot</b>\n"
         "Alur otomatis: Scan TikTok → Download 1 video → Upload IG (Playwright + Cookies) → Hapus video → Loop.\n\n"
         "Pilih tombol di bawah atau ketik perintah:\n"
-        "/login · /cek · /logout · /setcookies · /setprofile · /setcaption · /setwatermark · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
+        "/vnc · /stopvnc · /login · /cek · /logout · /setcookies · /setprofile · /setcaption · /setwatermark · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
         reply_markup=main_keyboard(),
     )
 
@@ -438,6 +481,12 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await context.bot.send_message(
             chat_id,
             "Bot upload sedang berjalan. Jalankan /stop dulu sebelum membuka sesi /login.",
+        )
+        return
+    if vnc_session is not None:
+        await context.bot.send_message(
+            chat_id,
+            "Sesi VNC browser masih aktif. Jalankan /stopvnc dulu sebelum memakai /login.",
         )
         return
 
@@ -508,6 +557,84 @@ async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_html(
         "Untuk menghapus sesi login browser Chromium tersimpan, ketik:\n<code>/logout confirm</code>"
     )
+
+
+async def cmd_vnc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global vnc_session
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    chat_id = update.effective_chat.id
+
+    if runtime_info["running"]:
+        await context.bot.send_message(
+            chat_id,
+            "Bot upload sedang berjalan. Jalankan /stop dulu sebelum membuka VNC browser.",
+        )
+        return
+
+    if vnc_session is not None and vnc_session.active:
+        minutes = max(1, vnc_session.timeout_seconds // 60)
+        await context.bot.send_message(
+            chat_id,
+            "<b>VNC Browser sudah aktif!</b>\n"
+            f"Link: {html.escape(vnc_session.url)}\n"
+            f"Password sementara: <code>{html.escape(vnc_session.password)}</code>\n\n"
+            f"Setelah selesai login Instagram, kirim <b>/stopvnc</b> (atau otomatis tutup dalam {minutes} menit).",
+            parse_mode="HTML",
+        )
+        return
+
+    await close_login_session()
+    await context.bot.send_message(
+        chat_id,
+        "Menyiapkan browser Chromium VNC di VPS... Mohon tunggu sekitar 5 detik.",
+    )
+
+    session = VncBrowserSession()
+    try:
+        url, password = await session.start()
+    except Exception as exc:
+        await session.stop()
+        logger.error("Gagal membuka VNC browser: %s", exc)
+        await context.bot.send_message(
+            chat_id,
+            f"Gagal membuka VNC browser:\n<code>{html.escape(str(exc)[:450])}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    vnc_session = session
+    minutes = max(1, session.timeout_seconds // 60)
+    await _schedule_vnc_timeout(context.application, chat_id, session.timeout_seconds)
+    await context.bot.send_message(
+        chat_id,
+        "<b>VNC Browser Siap Digunakan!</b>\n"
+        f"Buka link ini di browser HP/laptop Anda:\n{html.escape(url)}\n\n"
+        f"Password VNC sementara: <code>{html.escape(password)}</code>\n\n"
+        "<b>Langkah:</b>\n"
+        "1. Klik link di atas lalu masukkan password.\n"
+        "2. Login ke Instagram langsung di Chromium (termasuk 2FA/verifikasi jika diminta).\n"
+        "3. Setelah beranda Instagram tampil, kirim <b>/stopvnc</b> agar sesi tersimpan permanen di <code>data/ig_profile/</code> dan siap dipakai <b>/run</b>.\n\n"
+        f"<i>Otomatis ditutup dalam {minutes} menit untuk menjaga RAM dan keamanan VPS.</i>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_stopvnc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    chat_id = update.effective_chat.id
+    closed = await close_vnc_session()
+    if closed:
+        await context.bot.send_message(
+            chat_id,
+            "VNC browser ditutup dan sesi login tersimpan di <code>data/ig_profile/</code>.\nSekarang Anda bisa menjalankan <b>/run</b>.",
+            parse_mode="HTML",
+        )
+    else:
+        await context.bot.send_message(chat_id, "VNC browser saat ini tidak sedang aktif.")
 
 
 async def cmd_setprofile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -626,6 +753,12 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "Sesi /login browser masih terbuka. Selesaikan login atau ketik /cancel dulu sebelum menjalankan /run.",
         )
         return
+    if vnc_session is not None:
+        await context.bot.send_message(
+            chat_id,
+            "Sesi VNC browser masih aktif. Kirim /stopvnc dulu agar profil data/ig_profile/ tersimpan dan bisa dipakai /run.",
+        )
+        return
     if not has_saved_browser_profile() and not COOKIES_FILE.exists():
         await context.bot.send_message(
             chat_id,
@@ -717,7 +850,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     action = query.data
     uid = update.effective_user.id
 
-    if action == "act_login":
+    if action == "act_vnc":
+        await cmd_vnc(update, context)
+    elif action == "act_stopvnc":
+        await cmd_stopvnc(update, context)
+    elif action == "act_login":
         await cmd_login(update, context)
     elif action == "act_cek":
         await cmd_cek(update, context)
@@ -879,6 +1016,8 @@ def main() -> None:
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("vnc", cmd_vnc))
+    app.add_handler(CommandHandler("stopvnc", cmd_stopvnc))
     app.add_handler(CommandHandler("login", cmd_login))
     app.add_handler(CommandHandler("cek", cmd_cek))
     app.add_handler(CommandHandler("logout", cmd_logout))

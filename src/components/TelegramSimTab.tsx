@@ -24,6 +24,8 @@ function nowTime(): string {
 
 const COMMAND_DOCS = [
   { cmd: '/start', desc: 'Tampilkan menu utama dan tombol kontrol inline' },
+  { cmd: '/vnc', desc: 'Buka browser Chromium via link noVNC + password sementara' },
+  { cmd: '/stopvnc', desc: 'Tutup link VNC dan simpan sesi login ke data/ig_profile/' },
   { cmd: '/login', desc: 'Login Instagram langsung di Chromium dengan screenshot per tahap' },
   { cmd: '/cek', desc: 'Ambil screenshot terbaru dari sesi /login yang sedang terbuka' },
   { cmd: '/logout confirm', desc: 'Hapus profil browser tersimpan (data/ig_profile/)' },

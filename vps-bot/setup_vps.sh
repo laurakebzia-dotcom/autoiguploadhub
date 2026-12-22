@@ -5,7 +5,7 @@ APP_DIR="/opt/tikgram-bot"
 echo "=== Setup TikGram VPS Bot di ${APP_DIR} ==="
 
 sudo apt-get update -y
-sudo apt-get install -y python3 python3-venv python3-pip ffmpeg fonts-dejavu-core curl
+sudo apt-get install -y python3 python3-venv python3-pip ffmpeg fonts-dejavu-core curl xvfb x11vnc novnc websockify fluxbox
 
 mkdir -p "${APP_DIR}"
 cp -r ./* "${APP_DIR}/"

@@ -6,6 +6,8 @@ import setupShTemplate from '../../vps-bot/setup_vps.sh?raw';
 import storagePy from '../../vps-bot/storage.py?raw';
 import tiktokPy from '../../vps-bot/tiktok_service.py?raw';
 import systemdTemplate from '../../vps-bot/tt2ig-bot.service?raw';
+import vncManagerPy from '../../vps-bot/vnc_manager.py?raw';
+import setupVncSh from '../../vps-bot/setup_vnc.sh?raw';
 import { BotConfig, GeneratedFile } from '../types/bot';
 
 function sanitizePosixPath(input: string): string {
@@ -70,6 +72,12 @@ UPLOAD_MODE="${config.uploadMode === 'post_only' ? 'post_only' : 'reels_or_post'
 SEND_ERROR_SCREENSHOT="${config.includeErrorScreenshot ? 'true' : 'false'}"
 SKIP_EXISTING="${config.skipExisting ? 'true' : 'false'}"
 
+# noVNC browser login (/vnc)
+VNC_BIND_HOST="0.0.0.0"
+VNC_PUBLIC_HOST=""
+VNC_PORT="6080"
+VNC_IDLE_TIMEOUT="900"
+
 # User-Agent browser Chromium
 USER_AGENT="${safeUserAgent}"
 `;
@@ -129,6 +137,20 @@ sudo journalctl -u tt2ig-bot -f
       title: 'Playwright Chromium Uploader',
       description: 'Support UI Instagram Web 2026 (Creator/Personal), isi caption, konfirmasi upload, dan screenshot error.',
       content: igPy,
+    },
+    {
+      path: 'vnc_manager.py',
+      language: 'python',
+      title: 'noVNC Browser Controller',
+      description: 'Membuka Chromium asli di atas Xvfb + x11vnc + noVNC web link dengan password sekali pakai.',
+      content: vncManagerPy,
+    },
+    {
+      path: 'setup_vnc.sh',
+      language: 'bash',
+      title: 'Installer Paket VNC',
+      description: 'Memasang xvfb, x11vnc, novnc, websockify, dan fluxbox di VPS Ubuntu/Debian.',
+      content: setupVncSh,
     },
     {
       path: 'tiktok_service.py',

@@ -74,6 +74,12 @@ UPLOAD_MODE = os.getenv("UPLOAD_MODE", "reels_or_post").strip()
 SEND_ERROR_SCREENSHOT = _parse_bool("SEND_ERROR_SCREENSHOT", True)
 SKIP_EXISTING = _parse_bool("SKIP_EXISTING", True)
 
+# Konfigurasi noVNC browser login (/vnc)
+VNC_BIND_HOST = os.getenv("VNC_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
+VNC_PUBLIC_HOST = os.getenv("VNC_PUBLIC_HOST", "").strip()
+VNC_PORT = _parse_int("VNC_PORT", 6080, 1024, 65535)
+VNC_IDLE_TIMEOUT = _parse_int("VNC_IDLE_TIMEOUT", 900, 120, 3600)
+
 USER_AGENT = os.getenv(
     "USER_AGENT",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
