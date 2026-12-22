@@ -79,6 +79,7 @@ VNC_BIND_HOST = os.getenv("VNC_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
 VNC_PUBLIC_HOST = os.getenv("VNC_PUBLIC_HOST", "").strip()
 VNC_PORT = _parse_int("VNC_PORT", 6080, 1024, 65535)
 VNC_IDLE_TIMEOUT = _parse_int("VNC_IDLE_TIMEOUT", 900, 120, 3600)
+VNC_MOBILE_MODE = _parse_bool("VNC_MOBILE_MODE", True)
 
 USER_AGENT = os.getenv(
     "USER_AGENT",

@@ -77,6 +77,7 @@ VNC_BIND_HOST="0.0.0.0"
 VNC_PUBLIC_HOST=""
 VNC_PORT="6080"
 VNC_IDLE_TIMEOUT="900"
+VNC_MOBILE_MODE="true"
 
 # User-Agent browser Chromium
 USER_AGENT="${safeUserAgent}"

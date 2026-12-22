@@ -16,6 +16,7 @@ from config import (
     USER_AGENT,
     VNC_BIND_HOST,
     VNC_IDLE_TIMEOUT,
+    VNC_MOBILE_MODE,
     VNC_PORT,
     VNC_PUBLIC_HOST,
 )
@@ -24,9 +25,13 @@ logger = logging.getLogger("tikgram.vnc")
 
 VNC_DISPLAY = ":99"
 VNC_INTERNAL_PORT = 5900
-VNC_SCREEN_RES = "1280x800x24"
 VNC_PASSWD_FILE = DATA_DIR / ".vnc_passwd"
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+
+MOBILE_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
 
 
 def _detect_novnc_web_dir() -> str | None:
@@ -208,10 +213,22 @@ class VncBrowserSession:
         has_cloudflared = shutil.which("cloudflared") is not None
         ws_bind_host = "127.0.0.1" if has_cloudflared else VNC_BIND_HOST
 
+        if VNC_MOBILE_MODE:
+            screen_w, screen_h = 430, 820
+            win_w, win_h = 430, 820
+            vp_w, vp_h = 412, 760
+            ua = MOBILE_USER_AGENT
+        else:
+            screen_w, screen_h = 1280, 800
+            win_w, win_h = 1280, 780
+            vp_w, vp_h = 1240, 740
+            ua = USER_AGENT
+        screen_res = f"{screen_w}x{screen_h}x24"
+
         try:
-            # 1. Virtual display Xvfb
+            # 1. Virtual display Xvfb (portrait mobile default agar pas di layar HP)
             xvfb = subprocess.Popen(
-                ["Xvfb", VNC_DISPLAY, "-screen", "0", VNC_SCREEN_RES, "-nolisten", "tcp"],
+                ["Xvfb", VNC_DISPLAY, "-screen", "0", screen_res, "-nolisten", "tcp"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=env,
@@ -283,29 +300,36 @@ class VncBrowserSession:
 
             # 5. Luncurkan Chromium asli (non-headless) dengan profil permanen data/ig_profile
             self._pw = await async_playwright().start()
-            self._context = await self._pw.chromium.launch_persistent_context(
-                user_data_dir=str(PROFILE_DIR),
-                headless=False,
-                viewport={"width": 1240, "height": 740},
-                user_agent=USER_AGENT,
-                locale="en-US",
-                env=env,
-                args=[
+            context_kwargs: dict = {
+                "user_data_dir": str(PROFILE_DIR),
+                "headless": False,
+                "viewport": {"width": vp_w, "height": vp_h},
+                "user_agent": ua,
+                "locale": "en-US",
+                "env": env,
+                "args": [
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                     "--disable-blink-features=AutomationControlled",
                     "--window-position=0,0",
-                    "--window-size=1280,780",
-                    "--start-maximized",
+                    f"--window-size={win_w},{win_h}",
                 ],
-            )
+            }
+            if VNC_MOBILE_MODE:
+                context_kwargs["is_mobile"] = True
+                context_kwargs["has_touch"] = True
+                context_kwargs["device_scale_factor"] = 1
+            else:
+                context_kwargs["args"].append("--start-maximized")
+
+            self._context = await self._pw.chromium.launch_persistent_context(**context_kwargs)
             self._page = (
                 self._context.pages[0] if self._context.pages else await self._context.new_page()
             )
             await self._page.goto(
-                "https://www.instagram.com/",
+                "https://www.instagram.com/accounts/login/",
                 wait_until="domcontentloaded",
                 timeout=60000,
             )
@@ -317,13 +341,17 @@ class VncBrowserSession:
                 if cf_proc is not None and tunnel_url:
                     self._procs.append(cf_proc)
 
+            # Gunakan vnc_lite.html pada mode mobile agar tanpa panel samping lebar & penuh di layar HP
+            page_file = "vnc_lite.html" if (VNC_MOBILE_MODE and (Path(novnc_dir) / "vnc_lite.html").exists()) else "vnc.html"
+            query = "autoconnect=true&scale=true&path=websockify" if page_file == "vnc_lite.html" else "autoconnect=true&resize=scale&path=websockify"
+
             if tunnel_url:
-                self.url = f"{tunnel_url}/vnc.html?autoconnect=true&resize=scale&path=websockify"
-                logger.info("Sesi VNC HTTPS aktif lewat Cloudflare Tunnel: %s", tunnel_url)
+                self.url = f"{tunnel_url}/{page_file}?{query}"
+                logger.info("Sesi VNC HTTPS (%s) aktif lewat Cloudflare Tunnel: %s", "mobile" if VNC_MOBILE_MODE else "desktop", tunnel_url)
             else:
                 public_host = await asyncio.to_thread(_detect_public_ip)
-                self.url = f"http://{public_host}:{VNC_PORT}/vnc.html?autoconnect=true&resize=scale&path=websockify"
-                logger.info("Sesi VNC HTTP aktif pada port %d (host=%s).", VNC_PORT, public_host)
+                self.url = f"http://{public_host}:{VNC_PORT}/{page_file}?{query}"
+                logger.info("Sesi VNC HTTP (%s) aktif pada port %d (host=%s).", "mobile" if VNC_MOBILE_MODE else "desktop", VNC_PORT, public_host)
 
             self.active = True
             return self.url, self.password
