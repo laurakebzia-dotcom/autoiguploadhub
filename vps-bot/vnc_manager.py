@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ VNC_DISPLAY = ":99"
 VNC_INTERNAL_PORT = 5900
 VNC_SCREEN_RES = "1280x800x24"
 VNC_PASSWD_FILE = DATA_DIR / ".vnc_passwd"
+TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 
 
 def _detect_novnc_web_dir() -> str | None:
@@ -81,11 +83,9 @@ def _clear_stale_profile_locks() -> None:
 
 
 def _create_vnc_passwd_file(password: str) -> None:
-    """Buat file password terenkripsi x11vnc (chmod 600) tanpa menaruh password di argumen ps."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if VNC_PASSWD_FILE.exists():
         VNC_PASSWD_FILE.unlink(missing_ok=True)
-    # x11vnc -storepasswd membaca file/password secara lokal; simpan via stdin agar tidak muncul di argv
     proc = subprocess.run(
         ["x11vnc", "-storepasswd", password, str(VNC_PASSWD_FILE)],
         capture_output=True,
@@ -115,8 +115,46 @@ def _terminate_proc(proc: subprocess.Popen | None) -> None:
         pass
 
 
+def _start_cloudflared_tunnel(port: int) -> tuple[subprocess.Popen, str] | tuple[None, None]:
+    """Buat link HTTPS sementara otomatis via Cloudflare Quick Tunnel (tanpa buka port firewall)."""
+    cf_bin = shutil.which("cloudflared")
+    if not cf_bin:
+        return None, None
+
+    log_path = DATA_DIR / ".cloudflared.log"
+    log_path.unlink(missing_ok=True)
+    log_file = log_path.open("w+", encoding="utf-8")
+
+    proc = subprocess.Popen(
+        [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        shell=False,
+    )
+    log_file.close()
+
+    # Tunggu URL *.trycloudflare.com muncul (maks 18 detik)
+    import time
+
+    deadline = time.monotonic() + 18.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            content = log_path.read_text(encoding="utf-8", errors="ignore")
+            match = TRYCLOUDFLARE_RE.search(content)
+            if match:
+                return proc, match.group(0)
+        except OSError:
+            pass
+        time.sleep(0.6)
+
+    _terminate_proc(proc)
+    return None, None
+
+
 class VncBrowserSession:
-    """Menjalankan Chromium non-headless (data/ig_profile) di atas Xvfb + x11vnc + noVNC."""
+    """Menjalankan Chromium non-headless (data/ig_profile) di atas Xvfb + x11vnc + noVNC (+ HTTPS tunnel opsional)."""
 
     def __init__(self) -> None:
         self._procs: list[subprocess.Popen] = []
@@ -134,7 +172,7 @@ class VncBrowserSession:
             raise RuntimeError(
                 "Paket VNC belum terpasang di VPS: "
                 + ", ".join(missing)
-                + ". Jalankan: chmod +x setup_vnc.sh && ./setup_vnc.sh"
+                + ". Jalankan: chmod +x vps-bot/setup_vnc.sh && ./vps-bot/setup_vnc.sh"
             )
 
         novnc_dir = _detect_novnc_web_dir()
@@ -144,13 +182,15 @@ class VncBrowserSession:
         _clear_stale_x11_lock()
         _clear_stale_profile_locks()
 
-        # Buat password VNC acak sekali pakai (8-12 karakter mudah diketik di HP)
         raw_pw = secrets.token_urlsafe(9).replace("-", "a").replace("_", "b")[:10]
         self.password = raw_pw
         _create_vnc_passwd_file(raw_pw)
 
         env = os.environ.copy()
         env["DISPLAY"] = VNC_DISPLAY
+
+        has_cloudflared = shutil.which("cloudflared") is not None
+        ws_bind_host = "127.0.0.1" if has_cloudflared else VNC_BIND_HOST
 
         try:
             # 1. Virtual display Xvfb
@@ -166,7 +206,7 @@ class VncBrowserSession:
             if xvfb.poll() is not None:
                 raise RuntimeError("Xvfb gagal dijalankan pada display :99.")
 
-            # 2. Window manager ringan agar jendela Chromium penuh & rapi
+            # 2. Window manager ringan
             if shutil.which("fluxbox"):
                 wm = subprocess.Popen(
                     ["fluxbox"],
@@ -178,7 +218,7 @@ class VncBrowserSession:
                 self._procs.append(wm)
                 await asyncio.sleep(0.6)
 
-            # 3. x11vnc hanya listen di localhost:5900 dengan password wajib (-rfbauth)
+            # 3. x11vnc hanya listen di localhost:5900 dengan password wajib
             x11vnc = subprocess.Popen(
                 [
                     "x11vnc",
@@ -203,8 +243,8 @@ class VncBrowserSession:
             if x11vnc.poll() is not None:
                 raise RuntimeError("x11vnc gagal dijalankan di localhost:5900.")
 
-            # 4. websockify menyajikan antarmuka web noVNC
-            ws_listen = f"{VNC_BIND_HOST}:{VNC_PORT}"
+            # 4. websockify menyajikan noVNC
+            ws_listen = f"{ws_bind_host}:{VNC_PORT}"
             websockify = subprocess.Popen(
                 [
                     "websockify",
@@ -254,10 +294,22 @@ class VncBrowserSession:
                 timeout=60000,
             )
 
-            public_host = await asyncio.to_thread(_detect_public_ip)
-            self.url = f"http://{public_host}:{VNC_PORT}/vnc.html?autoconnect=true&resize=scale"
+            # 6. Gunakan HTTPS Cloudflare Quick Tunnel otomatis jika cloudflared terpasang
+            tunnel_url = None
+            if has_cloudflared:
+                cf_proc, tunnel_url = await asyncio.to_thread(_start_cloudflared_tunnel, VNC_PORT)
+                if cf_proc is not None and tunnel_url:
+                    self._procs.append(cf_proc)
+
+            if tunnel_url:
+                self.url = f"{tunnel_url}/vnc.html?autoconnect=true&resize=scale"
+                logger.info("Sesi VNC HTTPS aktif lewat Cloudflare Tunnel: %s", tunnel_url)
+            else:
+                public_host = await asyncio.to_thread(_detect_public_ip)
+                self.url = f"http://{public_host}:{VNC_PORT}/vnc.html?autoconnect=true&resize=scale"
+                logger.info("Sesi VNC HTTP aktif pada port %d (host=%s).", VNC_PORT, public_host)
+
             self.active = True
-            logger.info("Sesi VNC browser aktif pada port %d (host=%s).", VNC_PORT, public_host)
             return self.url, self.password
         except Exception:
             await self.stop()
@@ -279,16 +331,16 @@ class VncBrowserSession:
         self._page = None
         self._pw = None
 
-        # Hentikan websockify -> x11vnc -> fluxbox -> Xvfb secara terbalik
         for proc in reversed(self._procs):
             _terminate_proc(proc)
         self._procs.clear()
 
-        if VNC_PASSWD_FILE.exists():
-            try:
-                VNC_PASSWD_FILE.unlink()
-            except OSError:
-                pass
+        for tmp_file in (VNC_PASSWD_FILE, DATA_DIR / ".cloudflared.log"):
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except OSError:
+                    pass
         _clear_stale_x11_lock()
         self.url = ""
         self.password = ""
