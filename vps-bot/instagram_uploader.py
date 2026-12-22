@@ -11,7 +11,7 @@ from storage import load_cookies
 logger = logging.getLogger("tikgram.instagram")
 
 CREATE_NAME_RE = re.compile(
-    r"^(create|new\s*post|create\s*post|buat|postingan\s*baru|buat\s*postingan|unggah|upload)$",
+    r"^(post|create|new\s*post|create\s*post|buat|postingan|postingan\s*baru|buat\s*postingan|unggah|upload)$",
     re.IGNORECASE,
 )
 
@@ -51,27 +51,44 @@ async def _click_first_visible(page: Page, selectors: list[str], timeout_ms: int
     return False
 
 
-async def _is_upload_ui_visible(page: Page) -> bool:
-    """Cek apakah dialog upload atau submenu Post/Reel sudah muncul setelah klik Create."""
+async def _is_upload_modal_open(page: Page) -> bool:
+    """Cek apakah modal upload 'Create new post' sudah terbuka."""
     try:
         if await page.locator('input[type="file"]').count() > 0:
             return True
     except Exception:
         pass
-    checks = [
-        'div[role="dialog"]:has-text("Select from computer")',
-        'div[role="dialog"]:has-text("Pilih dari komputer")',
-        'div[role="dialog"]:has-text("Create new post")',
-        'div[role="dialog"]:has-text("Buat postingan baru")',
-        'div[role="dialog"]:has-text("Drag photos and videos")',
-        'span:text-is("Post")',
-        'span:text-is("Postingan")',
+
+    text_checks = [
+        "Select from computer",
+        "Pilih dari komputer",
+        "Drag photos and videos here",
+        "Seret foto dan video ke sini",
+        "Create new post",
+        "Buat postingan baru",
+    ]
+    for txt in text_checks:
+        try:
+            if await page.get_by_text(txt, exact=False).first.is_visible(timeout=500):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _is_upload_ui_visible(page: Page) -> bool:
+    """Cek apakah modal upload atau menu dropdown Post sudah muncul setelah klik tombol sidebar."""
+    if await _is_upload_modal_open(page):
+        return True
+    menu_checks = [
         'div[role="menuitem"]:has-text("Post")',
         'div[role="menuitem"]:has-text("Postingan")',
+        'div[role="menu"] span:text-is("Post")',
+        'div[role="menu"] span:text-is("Postingan")',
     ]
-    for sel in checks:
+    for sel in menu_checks:
         try:
-            if await page.locator(sel).first.is_visible(timeout=600):
+            if await page.locator(sel).first.is_visible(timeout=400):
                 return True
         except Exception:
             continue
@@ -114,8 +131,13 @@ async def _open_create_dialog(page: Page) -> None:
     if await _is_upload_ui_visible(page):
         return
 
-    # 1. Selector eksplisit (Bahasa Inggris + Indonesia + svg title)
+    # 1. Selector eksplisit (prioritaskan 'Post' dari UI Instagram Creator 2026)
     explicit_selectors = [
+        'a:has(svg[aria-label="Post"])',
+        'div[role="button"]:has(svg[aria-label="Post"])',
+        'svg[aria-label="Post"]',
+        'a:has(svg[aria-label="Postingan"])',
+        'svg[aria-label="Postingan"]',
         'svg[aria-label="New post"]',
         'svg[aria-label="New Post"]',
         'svg[aria-label="Create"]',
@@ -131,10 +153,12 @@ async def _open_create_dialog(page: Page) -> None:
         'div[role="button"]:has(svg[aria-label="Create"])',
         'div[role="button"]:has(svg[aria-label="Postingan baru"])',
         'div[role="button"]:has(svg[aria-label="Buat"])',
+        '[aria-label="Post"]',
         '[aria-label="New post"]',
         '[aria-label="Create"]',
         '[aria-label="Postingan baru"]',
         '[aria-label="Buat"]',
+        'span:text-is("Post")',
         'span:text-is("Create")',
         'span:text-is("Buat")',
         'span:text-is("New post")',
@@ -146,9 +170,9 @@ async def _open_create_dialog(page: Page) -> None:
             loc = page.locator(selector).first
             if await loc.is_visible(timeout=1000):
                 await loc.click()
-                await page.wait_for_timeout(1200)
+                await page.wait_for_timeout(1800)
                 if await _is_upload_ui_visible(page):
-                    logger.info("Tombol Create ditemukan lewat selector: %s", selector)
+                    logger.info("Tombol Create/Post ditemukan lewat selector: %s", selector)
                     return
         except Exception:
             continue
@@ -219,7 +243,7 @@ async def _open_create_dialog(page: Page) -> None:
         if coords:
             logger.info("Mencoba klik ikon Create pada posisi rail kiri Creator (%.0f, %.0f)", coords["x"], coords["y"])
             await page.mouse.click(coords["x"], coords["y"])
-            await page.wait_for_timeout(1500)
+            await page.wait_for_timeout(2500)
             if await _is_upload_ui_visible(page):
                 logger.info("Tombol Create berhasil dibuka lewat fallback posisi Creator rail.")
                 return
@@ -323,29 +347,27 @@ async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
             await _assert_logged_in(page)
             await _dismiss_popups(page)
 
-            # 1. Buka dialog Create / New post
+            # 1. Buka dialog Create / Post
             await _open_create_dialog(page)
-            await page.wait_for_timeout(1200)
+            await page.wait_for_timeout(1500)
 
-            # Jika muncul submenu (Post / Live video / Ad / Reel), pilih Post
-            if await page.locator('input[type="file"]').count() == 0:
+            # Jika yang terbuka baru menu dropdown (bukan modal upload), klik menuitem Post
+            if not await _is_upload_modal_open(page):
                 await _click_first_visible(
                     page,
                     [
                         'div[role="menuitem"]:has-text("Post")',
                         'div[role="menuitem"]:has-text("Postingan")',
-                        'a:has-text("Post")',
-                        'span:text-is("Post")',
-                        'span:text-is("Postingan")',
-                        'div[role="button"]:has-text("Post")',
+                        'div[role="menu"] span:text-is("Post")',
+                        'div[role="menu"] span:text-is("Postingan")',
                     ],
                     timeout_ms=3000,
                 )
-                await page.wait_for_timeout(1500)
+                await page.wait_for_timeout(2000)
 
             # 2. Attach file video MP4
             await _attach_video_file(page, video_path)
-            await page.wait_for_timeout(4000)
+            await page.wait_for_timeout(4500)
 
             # Tutup popup "Video posts are now shared as reels"
             await _dismiss_popups(page)
@@ -366,31 +388,23 @@ async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
                     pass
 
             # 3. Klik Next pertama (Crop)
-            next_1 = await _click_first_visible(
-                page,
-                [
-                    'div[role="dialog"] button:has-text("Next")',
-                    'div[role="dialog"] div[role="button"]:text-is("Next")',
-                    'div[role="dialog"] button:has-text("Selanjutnya")',
-                    'div[role="dialog"] div[role="button"]:text-is("Selanjutnya")',
-                ],
-                timeout_ms=15000,
-            )
+            next_selectors = [
+                'div[role="dialog"] button:has-text("Next")',
+                'div[role="dialog"] div[role="button"]:text-is("Next")',
+                'div[role="dialog"] button:has-text("Selanjutnya")',
+                'div[role="dialog"] div[role="button"]:text-is("Selanjutnya")',
+                'div[role="button"]:text-is("Next")',
+                'button:has-text("Next")',
+                'div[role="button"]:text-is("Selanjutnya")',
+                'button:has-text("Selanjutnya")',
+            ]
+            next_1 = await _click_first_visible(page, next_selectors, timeout_ms=10000)
             if not next_1:
                 raise RuntimeError("Tombol 'Next' tahap crop tidak ditemukan.")
-            await page.wait_for_timeout(2000)
+            await page.wait_for_timeout(2500)
 
             # 4. Klik Next kedua (Filter / Cover / Edit)
-            next_2 = await _click_first_visible(
-                page,
-                [
-                    'div[role="dialog"] button:has-text("Next")',
-                    'div[role="dialog"] div[role="button"]:text-is("Next")',
-                    'div[role="dialog"] button:has-text("Selanjutnya")',
-                    'div[role="dialog"] div[role="button"]:text-is("Selanjutnya")',
-                ],
-                timeout_ms=15000,
-            )
+            next_2 = await _click_first_visible(page, next_selectors, timeout_ms=10000)
             if not next_2:
                 raise RuntimeError("Tombol 'Next' tahap edit tidak ditemukan.")
             await page.wait_for_timeout(2500)
@@ -428,6 +442,10 @@ async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
                     'div[role="dialog"] button:has-text("Share")',
                     'div[role="dialog"] div[role="button"]:text-is("Bagikan")',
                     'div[role="dialog"] button:has-text("Bagikan")',
+                    'div[role="button"]:text-is("Share")',
+                    'button:has-text("Share")',
+                    'div[role="button"]:text-is("Bagikan")',
+                    'button:has-text("Bagikan")',
                 ],
                 timeout_ms=10000,
             )
