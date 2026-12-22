@@ -33,6 +33,335 @@ MOBILE_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 )
 
+MOBILE_VNC_HTML = r"""<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
+  <title>TikGram VNC Mobile</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100dvh;
+      overflow: hidden; background: #09090b; color: #f4f4f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .app { display: flex; flex-direction: column; width: 100%; height: 100dvh; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; padding: 6px 10px; background: #18181b; border-bottom: 1px solid #27272a;
+      font-size: 12px; flex-shrink: 0;
+    }
+    .status-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .dot { width: 8px; height: 8px; border-radius: 999px; background: #f59e0b; flex-shrink: 0; }
+    .dot.ok { background: #10b981; }
+    .dot.err { background: #ef4444; }
+    .status-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #d4d4d8; }
+    .top-actions { display: flex; gap: 6px; flex-shrink: 0; }
+    .mini-btn {
+      background: #27272a; color: #f4f4f5; border: 1px solid #3f3f46;
+      border-radius: 6px; padding: 4px 8px; font-size: 11px; font-weight: 600;
+    }
+    .mini-btn:active { background: #3f3f46; }
+    .screen-wrap {
+      position: relative; flex: 1; min-height: 0; width: 100%;
+      background: #000; display: flex; align-items: center; justify-content: center;
+      overflow: hidden; touch-action: none;
+    }
+    #screen { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+    .overlay {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      padding: 16px; background: rgba(9, 9, 11, 0.92); z-index: 20;
+    }
+    .overlay.hidden { display: none; }
+    .card {
+      width: 100%; max-width: 340px; background: #18181b; border: 1px solid #27272a;
+      border-radius: 12px; padding: 18px;
+    }
+    .card h2 { margin: 0 0 6px; font-size: 16px; }
+    .card p { margin: 0 0 12px; font-size: 13px; color: #a1a1aa; line-height: 1.4; }
+    .err-msg { color: #fca5a5; font-size: 12px; margin-bottom: 10px; display: none; }
+    .err-msg.show { display: block; }
+    .pass-input {
+      width: 100%; padding: 11px 12px; border-radius: 8px; border: 1px solid #3f3f46;
+      background: #09090b; color: #fff; font-size: 15px; margin-bottom: 10px; outline: none;
+    }
+    .pass-input:focus { border-color: #3b82f6; }
+    .primary-btn {
+      width: 100%; padding: 11px 14px; border-radius: 8px; border: 0;
+      background: #2563eb; color: #fff; font-size: 14px; font-weight: 600;
+    }
+    .primary-btn:active { background: #1d4ed8; }
+    .controls {
+      flex-shrink: 0; background: #18181b; border-top: 1px solid #27272a;
+      padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .quick-row {
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px;
+    }
+    .qbtn {
+      background: #27272a; color: #f4f4f5; border: 1px solid #3f3f46;
+      border-radius: 7px; padding: 7px 2px; font-size: 11px; font-weight: 600;
+      text-align: center;
+    }
+    .qbtn:active { background: #3f3f46; }
+    .input-row { display: flex; gap: 6px; align-items: center; }
+    .text-input {
+      flex: 1; min-width: 0; padding: 9px 10px; border-radius: 8px;
+      border: 1px solid #3f3f46; background: #09090b; color: #fff;
+      font-size: 15px; outline: none;
+    }
+    .text-input:focus { border-color: #3b82f6; }
+    .icon-btn {
+      background: #27272a; color: #f4f4f5; border: 1px solid #3f3f46;
+      border-radius: 8px; padding: 9px 10px; font-size: 13px; flex-shrink: 0;
+    }
+    .send-btn {
+      background: #2563eb; color: #fff; border: 0; border-radius: 8px;
+      padding: 9px 13px; font-size: 13px; font-weight: 700; flex-shrink: 0;
+    }
+    .send-btn:active { background: #1d4ed8; }
+    .hint {
+      font-size: 10px; color: #a1a1aa; text-align: center; line-height: 1.25;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="topbar">
+      <div class="status-wrap">
+        <span id="dot" class="dot"></span>
+        <span id="status" class="status-text">Menghubungkan ke VNC...</span>
+      </div>
+      <div class="top-actions">
+        <button id="fitBtn" class="mini-btn" type="button">Fit</button>
+        <button id="reconnectBtn" class="mini-btn" type="button">↻</button>
+      </div>
+    </div>
+
+    <div class="screen-wrap">
+      <div id="screen"></div>
+
+      <div id="passOverlay" class="overlay hidden">
+        <form id="passForm" class="card">
+          <h2>Login VNC Browser</h2>
+          <p>Masukkan password VNC sementara yang dikirim bot di Telegram.</p>
+          <div id="passErr" class="err-msg"></div>
+          <input id="passInput" class="pass-input" type="password" placeholder="Password VNC" autocomplete="off" required />
+          <button class="primary-btn" type="submit">Masuk</button>
+        </form>
+      </div>
+
+      <div id="discOverlay" class="overlay hidden">
+        <div class="card">
+          <h2>Koneksi Terputus</h2>
+          <p id="discMsg">Sesi VNC terputus atau sudah ditutup lewat /stopvnc.</p>
+          <button id="retryBtn" class="primary-btn" type="button">Hubungkan Ulang</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="quick-row">
+        <button id="keyTab" class="qbtn" type="button">Tab</button>
+        <button id="keyCtrlA" class="qbtn" type="button">Pilih</button>
+        <button id="keyBs" class="qbtn" type="button">Hapus</button>
+        <button id="keyUp" class="qbtn" type="button">▲</button>
+        <button id="keyDown" class="qbtn" type="button">▼</button>
+        <button id="keyEnter" class="qbtn" type="button">Enter</button>
+      </div>
+      <form id="textForm" class="input-row">
+        <input
+          id="textInput"
+          class="text-input"
+          type="text"
+          placeholder="Tap di sini untuk ketik / tempel..."
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          enterkeyhint="send"
+        />
+        <button id="maskBtn" class="icon-btn" type="button" title="Tampilkan/Sembunyikan">👁</button>
+        <button class="send-btn" type="submit">Kirim</button>
+      </form>
+      <div class="hint">1) Tap kolom di layar Instagram &nbsp;·&nbsp; 2) Ketik/tempel di kotak bawah &nbsp;·&nbsp; 3) Tap <b>Kirim</b></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import RFB from './core/rfb.js';
+
+    const params = new URLSearchParams(window.location.search);
+    const wsPath = (params.get('path') || 'websockify').replace(/^\/+/, '');
+    const wsProto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const wsUrl = wsProto + window.location.host + '/' + wsPath;
+
+    const screenEl = document.getElementById('screen');
+    const dotEl = document.getElementById('dot');
+    const statusEl = document.getElementById('status');
+    const passOverlay = document.getElementById('passOverlay');
+    const passForm = document.getElementById('passForm');
+    const passInput = document.getElementById('passInput');
+    const passErr = document.getElementById('passErr');
+    const discOverlay = document.getElementById('discOverlay');
+    const discMsg = document.getElementById('discMsg');
+    const retryBtn = document.getElementById('retryBtn');
+    const reconnectBtn = document.getElementById('reconnectBtn');
+    const fitBtn = document.getElementById('fitBtn');
+    const textForm = document.getElementById('textForm');
+    const textInput = document.getElementById('textInput');
+    const maskBtn = document.getElementById('maskBtn');
+
+    let rfb = null;
+    let isScaled = true;
+    let lastError = '';
+    let isSending = false;
+
+    function setStatus(text, state) {
+      statusEl.textContent = text;
+      dotEl.className = 'dot' + (state === 'ok' ? ' ok' : state === 'err' ? ' err' : '');
+    }
+
+    function connect() {
+      lastError = '';
+      passErr.classList.remove('show');
+      discOverlay.classList.add('hidden');
+      passOverlay.classList.add('hidden');
+      if (rfb) {
+        try { rfb.disconnect(); } catch (_) {}
+        rfb = null;
+      }
+      screenEl.innerHTML = '';
+      setStatus('Menghubungkan ke VNC...', 'warn');
+
+      rfb = new RFB(screenEl, wsUrl, { shared: true });
+      rfb.scaleViewport = isScaled;
+      rfb.resizeSession = false;
+      rfb.background = '#000000';
+
+      rfb.addEventListener('connect', () => {
+        passOverlay.classList.add('hidden');
+        discOverlay.classList.add('hidden');
+        setStatus('Terhubung (mode mobile)', 'ok');
+      });
+
+      rfb.addEventListener('credentialsrequired', () => {
+        setStatus('Masukkan password VNC', 'warn');
+        passOverlay.classList.remove('hidden');
+        setTimeout(() => passInput.focus(), 120);
+      });
+
+      rfb.addEventListener('securityfailure', (e) => {
+        const reason = (e.detail && e.detail.reason) ? e.detail.reason : 'Password VNC salah.';
+        lastError = reason;
+        passErr.textContent = reason;
+        passErr.classList.add('show');
+        passInput.value = '';
+        passOverlay.classList.remove('hidden');
+        setStatus('Password ditolak', 'err');
+      });
+
+      rfb.addEventListener('disconnect', (e) => {
+        const clean = e.detail && e.detail.clean;
+        setStatus('Terputus', 'err');
+        if (!passOverlay.classList.contains('hidden') && lastError) {
+          return;
+        }
+        discMsg.textContent = lastError
+          ? 'Gagal terhubung: ' + lastError
+          : clean
+            ? 'Sesi VNC ditutup. Jika belum selesai login, tekan Hubungkan Ulang.'
+            : 'Koneksi VNC terputus. Tekan Hubungkan Ulang.';
+        discOverlay.classList.remove('hidden');
+      });
+    }
+
+    function sendKeysym(keysym, code = null) {
+      if (!rfb) return;
+      rfb.sendKey(keysym, code, true);
+      rfb.sendKey(keysym, code, false);
+    }
+
+    function charToKeysym(ch) {
+      if (ch === '\n' || ch === '\r') return 0xff0d;
+      if (ch === '\t') return 0xff09;
+      const cp = ch.codePointAt(0);
+      if (cp >= 0x20 && cp <= 0x7e) return cp;
+      if (cp >= 0x00a0 && cp <= 0x00ff) return cp;
+      if (cp > 0xff) return 0x01000000 + cp;
+      return 0;
+    }
+
+    async function sendText(value) {
+      if (!rfb || !value || isSending) return;
+      isSending = true;
+      try {
+        for (const ch of Array.from(value)) {
+          const ks = charToKeysym(ch);
+          if (ks) {
+            rfb.sendKey(ks, null, true);
+            rfb.sendKey(ks, null, false);
+            await new Promise((r) => setTimeout(r, 12));
+          }
+        }
+      } finally {
+        isSending = false;
+      }
+    }
+
+    passForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!rfb) return;
+      passErr.classList.remove('show');
+      setStatus('Memverifikasi password...', 'warn');
+      rfb.sendCredentials({ password: passInput.value });
+    });
+
+    textForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const val = textInput.value;
+      if (!val) return;
+      textInput.value = '';
+      await sendText(val);
+    });
+
+    maskBtn.addEventListener('click', () => {
+      const hidden = textInput.type === 'password';
+      textInput.type = hidden ? 'text' : 'password';
+      maskBtn.textContent = hidden ? '👁' : '🙈';
+      textInput.focus();
+    });
+
+    document.getElementById('keyTab').addEventListener('click', () => sendKeysym(0xff09, 'Tab'));
+    document.getElementById('keyBs').addEventListener('click', () => sendKeysym(0xff08, 'Backspace'));
+    document.getElementById('keyEnter').addEventListener('click', () => sendKeysym(0xff0d, 'Enter'));
+    document.getElementById('keyUp').addEventListener('click', () => sendKeysym(0xff55, 'PageUp'));
+    document.getElementById('keyDown').addEventListener('click', () => sendKeysym(0xff56, 'PageDown'));
+    document.getElementById('keyCtrlA').addEventListener('click', () => {
+      if (!rfb) return;
+      rfb.sendKey(0xffe3, 'ControlLeft', true);
+      rfb.sendKey(0x0061, 'KeyA', true);
+      rfb.sendKey(0x0061, 'KeyA', false);
+      rfb.sendKey(0xffe3, 'ControlLeft', false);
+    });
+
+    fitBtn.addEventListener('click', () => {
+      isScaled = !isScaled;
+      if (rfb) rfb.scaleViewport = isScaled;
+      fitBtn.textContent = isScaled ? 'Fit' : '1:1';
+    });
+
+    retryBtn.addEventListener('click', connect);
+    reconnectBtn.addEventListener('click', connect);
+
+    connect();
+  </script>
+</body>
+</html>
+"""
+
 
 def _detect_novnc_web_dir() -> str | None:
     for candidate in ("/usr/share/novnc", "/usr/share/novnc/utils", "/opt/novnc"):
@@ -40,6 +369,31 @@ def _detect_novnc_web_dir() -> str | None:
         if (path / "vnc.html").exists():
             return str(path)
     return None
+
+
+def _prepare_mobile_novnc_dir(novnc_dir: str) -> str:
+    """Buat web root sementara berisi symlink aset noVNC + halaman mobile.html."""
+    target = DATA_DIR / "novnc_web"
+    target.mkdir(parents=True, exist_ok=True)
+    src = Path(novnc_dir)
+    for entry in src.iterdir():
+        if entry.name == "mobile.html":
+            continue
+        link = target / entry.name
+        if link.is_symlink() or link.exists():
+            try:
+                if link.is_symlink() or link.is_file():
+                    link.unlink()
+                else:
+                    shutil.rmtree(link)
+            except OSError:
+                continue
+        try:
+            link.symlink_to(entry)
+        except OSError:
+            pass
+    (target / "mobile.html").write_text(MOBILE_VNC_HTML, encoding="utf-8")
+    return str(target)
 
 
 def _detect_public_ip() -> str:
@@ -214,9 +568,10 @@ class VncBrowserSession:
         ws_bind_host = "127.0.0.1" if has_cloudflared else VNC_BIND_HOST
 
         if VNC_MOBILE_MODE:
-            screen_w, screen_h = 430, 820
-            win_w, win_h = 430, 820
-            vp_w, vp_h = 412, 760
+            # >=520px agar tidak terkena batas lebar minimum Chromium di Linux (menghindari tampilan terpotong)
+            screen_w, screen_h = 520, 920
+            win_w, win_h = 520, 920
+            vp_w, vp_h = 520, 920
             ua = MOBILE_USER_AGENT
         else:
             screen_w, screen_h = 1280, 800
@@ -224,6 +579,9 @@ class VncBrowserSession:
             vp_w, vp_h = 1240, 740
             ua = USER_AGENT
         screen_res = f"{screen_w}x{screen_h}x24"
+
+        use_mobile_page = VNC_MOBILE_MODE and (Path(novnc_dir) / "core" / "rfb.js").exists()
+        web_root = _prepare_mobile_novnc_dir(novnc_dir) if use_mobile_page else novnc_dir
 
         try:
             # 1. Virtual display Xvfb (portrait mobile default agar pas di layar HP)
@@ -239,8 +597,8 @@ class VncBrowserSession:
             if xvfb.poll() is not None:
                 raise RuntimeError("Xvfb gagal dijalankan pada display :99.")
 
-            # 2. Window manager ringan
-            if shutil.which("fluxbox"):
+            # 2. Window manager ringan hanya pada mode desktop (mode mobile tanpa taskbar Workspace agar layar penuh)
+            if not VNC_MOBILE_MODE and shutil.which("fluxbox"):
                 wm = subprocess.Popen(
                     ["fluxbox"],
                     stdout=subprocess.DEVNULL,
@@ -276,13 +634,13 @@ class VncBrowserSession:
             if x11vnc.poll() is not None:
                 raise RuntimeError("x11vnc gagal dijalankan di localhost:5900.")
 
-            # 4. websockify menyajikan noVNC
+            # 4. websockify menyajikan noVNC (atau mobile.html dengan toolbar ketik/tempel)
             ws_listen = f"{ws_bind_host}:{VNC_PORT}"
             websockify = subprocess.Popen(
                 [
                     "websockify",
                     "--web",
-                    novnc_dir,
+                    web_root,
                     ws_listen,
                     f"127.0.0.1:{VNC_INTERNAL_PORT}",
                 ],
@@ -300,6 +658,15 @@ class VncBrowserSession:
 
             # 5. Luncurkan Chromium asli (non-headless) dengan profil permanen data/ig_profile
             self._pw = await async_playwright().start()
+            browser_args = [
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-blink-features=AutomationControlled",
+                "--window-position=0,0",
+                f"--window-size={win_w},{win_h}",
+            ]
             context_kwargs: dict = {
                 "user_data_dir": str(PROFILE_DIR),
                 "headless": False,
@@ -307,32 +674,29 @@ class VncBrowserSession:
                 "user_agent": ua,
                 "locale": "en-US",
                 "env": env,
-                "args": [
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-blink-features=AutomationControlled",
-                    "--window-position=0,0",
-                    f"--window-size={win_w},{win_h}",
-                ],
+                "args": browser_args,
             }
             if VNC_MOBILE_MODE:
                 context_kwargs["is_mobile"] = True
                 context_kwargs["has_touch"] = True
                 context_kwargs["device_scale_factor"] = 1
+                browser_args.extend([
+                    "--kiosk",
+                    "--app=https://www.instagram.com/accounts/login/",
+                ])
             else:
-                context_kwargs["args"].append("--start-maximized")
+                browser_args.append("--start-maximized")
 
             self._context = await self._pw.chromium.launch_persistent_context(**context_kwargs)
             self._page = (
                 self._context.pages[0] if self._context.pages else await self._context.new_page()
             )
-            await self._page.goto(
-                "https://www.instagram.com/accounts/login/",
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
+            if "instagram.com" not in (self._page.url or ""):
+                await self._page.goto(
+                    "https://www.instagram.com/accounts/login/",
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
 
             # 6. Gunakan HTTPS Cloudflare Quick Tunnel otomatis jika cloudflared terpasang
             tunnel_url = None
@@ -341,9 +705,14 @@ class VncBrowserSession:
                 if cf_proc is not None and tunnel_url:
                     self._procs.append(cf_proc)
 
-            # Gunakan vnc_lite.html pada mode mobile agar tanpa panel samping lebar & penuh di layar HP
-            page_file = "vnc_lite.html" if (VNC_MOBILE_MODE and (Path(novnc_dir) / "vnc_lite.html").exists()) else "vnc.html"
-            query = "autoconnect=true&scale=true&path=websockify" if page_file == "vnc_lite.html" else "autoconnect=true&resize=scale&path=websockify"
+            # Mode mobile memakai mobile.html (keyboard/paste bar + tombol Tab/Enter/Hapus)
+            # Fallback ke vnc.html (memiliki tombol keyboard bawaan, bukan vnc_lite.html)
+            if use_mobile_page:
+                page_file = "mobile.html"
+                query = "path=websockify"
+            else:
+                page_file = "vnc.html"
+                query = "autoconnect=true&resize=scale&path=websockify"
 
             if tunnel_url:
                 self.url = f"{tunnel_url}/{page_file}?{query}"

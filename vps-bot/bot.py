@@ -613,8 +613,8 @@ async def cmd_vnc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Buka link ini di browser HP/laptop Anda:\n{html.escape(url)}\n\n"
         f"Password VNC sementara: <code>{html.escape(password)}</code>\n\n"
         "<b>Langkah:</b>\n"
-        "1. Klik link di atas lalu masukkan password.\n"
-        "2. Login ke Instagram langsung di Chromium (termasuk 2FA/verifikasi jika diminta).\n"
+        "1. Salin link di atas, buka di <b>Chrome</b>, lalu masukkan password.\n"
+        "2. Tap kolom di layar Instagram, lalu ketik/tempel username, password, atau kode 2FA lewat <b>kotak input di bagian bawah</b> dan tap <b>Kirim</b> (tersedia tombol Tab, Hapus, Enter).\n"
         "3. Setelah beranda Instagram tampil, kirim <b>/stopvnc</b> agar sesi tersimpan permanen di <code>data/ig_profile/</code> dan siap dipakai <b>/run</b>.\n\n"
         f"<i>Otomatis ditutup dalam {minutes} menit untuk menjaga RAM dan keamanan VPS.</i>",
         parse_mode="HTML",
