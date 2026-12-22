@@ -1486,6 +1486,7 @@ sudo apt-get install -y python3 python3-venv python3-pip ffmpeg curl
 
 mkdir -p "\${APP_DIR}"
 cp -r ./* "\${APP_DIR}/"
+[ -f .env.example ] && cp -n .env.example "\${APP_DIR}/.env.example" || true
 cd "\${APP_DIR}"
 
 python3 -m venv .venv

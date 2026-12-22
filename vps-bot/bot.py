@@ -1,0 +1,623 @@
+import asyncio
+import html
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from config import (
+    ALLOWED_ADMIN_IDS,
+    AUTO_DELETE_AFTER_UPLOAD,
+    BOT_LOG_FILE,
+    COOKIES_FILE,
+    ERROR_LOG_FILE,
+    ERROR_SCREENSHOT_FILE,
+    MAX_RETRIES,
+    MAX_VIDEOS_PER_RUN,
+    SEND_ERROR_SCREENSHOT,
+    SKIP_EXISTING,
+    TELEGRAM_BOT_TOKEN,
+    setup_logging,
+)
+from instagram_uploader import upload_video_to_instagram
+from storage import (
+    clear_temp_videos,
+    get_disk_summary,
+    load_state,
+    mark_uploaded,
+    parse_and_save_cookies,
+    record_failure,
+    safe_delete_video,
+    tail_file,
+    update_state,
+)
+from tiktok_service import download_single_video, scan_profile_videos, validate_tiktok_profile_url
+
+logger = setup_logging()
+
+worker_task: asyncio.Task[None] | None = None
+stop_event = asyncio.Event()
+runtime_info: dict[str, Any] = {
+    "running": False,
+    "phase": "idle",
+    "current_index": 0,
+    "total_in_run": 0,
+    "current_video_id": None,
+    "session_success": 0,
+    "session_failed": 0,
+}
+
+pending_input: dict[int, str] = {}
+
+
+def is_authorized(update: Update) -> bool:
+    user = update.effective_user
+    if user is None:
+        return False
+    if not ALLOWED_ADMIN_IDS:
+        logger.warning(
+            "ALLOWED_ADMIN_IDS kosong. User ID=%s (%s) mengakses bot.",
+            user.id,
+            user.username or "-",
+        )
+        return False
+    return user.id in ALLOWED_ADMIN_IDS
+
+
+async def reject_unauthorized(update: Update) -> None:
+    user = update.effective_user
+    uid = user.id if user else "unknown"
+    msg = (
+        "Akses ditolak.\n"
+        f"ID Telegram kamu: <code>{uid}</code>\n"
+        "Tambahkan ID ini ke <code>ALLOWED_ADMIN_IDS</code> di file .env VPS lalu restart bot."
+    )
+    if update.message:
+        await update.message.reply_html(msg)
+    elif update.callback_query:
+        await update.callback_query.answer("Akses ditolak.", show_alert=True)
+        if update.callback_query.message:
+            await update.callback_query.message.reply_html(msg)
+
+
+def main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Input Cookies", callback_data="act_cookies"),
+                InlineKeyboardButton("Link TikTok", callback_data="act_profile"),
+            ],
+            [
+                InlineKeyboardButton("Scan Video", callback_data="act_scan"),
+                InlineKeyboardButton("Ubah Caption", callback_data="act_caption"),
+            ],
+            [
+                InlineKeyboardButton("Start Loop", callback_data="act_run"),
+                InlineKeyboardButton("Stop Bot", callback_data="act_stop"),
+            ],
+            [
+                InlineKeyboardButton("Report Status", callback_data="act_report"),
+                InlineKeyboardButton("Error Logs", callback_data="act_errors"),
+            ],
+            [
+                InlineKeyboardButton("Log Aktivitas", callback_data="act_logs"),
+            ],
+        ]
+    )
+
+
+def format_report_text() -> str:
+    state = load_state()
+    disk = get_disk_summary()
+    cookies_ready = "Tersedia" if COOKIES_FILE.exists() else "Belum diatur"
+    status_label = "Berjalan" if runtime_info["running"] else "Berhenti"
+    uploaded_count = len(state.get("uploaded_ids", []))
+    total_scan = int(state.get("last_scan_total", 0))
+    remaining = max(0, total_scan - uploaded_count)
+
+    return (
+        "<b>Report TikGram VPS Bot</b>\n"
+        f"Status: <b>{status_label}</b> ({html.escape(str(runtime_info['phase']))})\n"
+        f"Cookies IG: {cookies_ready}\n"
+        f"Profile TikTok: {html.escape(str(state.get('tiktok_profile_url') or '-'))}\n"
+        f"Caption: <code>{html.escape(str(state.get('caption')))}</code>\n"
+        f"Jeda Upload: {state.get('delay_seconds')} detik\n\n"
+        f"Total Video (Scan terakhir): <b>{total_scan}</b>\n"
+        f"Sudah Terupload: <b>{uploaded_count}</b>\n"
+        f"Sisa Antrian: <b>{remaining}</b>\n"
+        f"Sukses (total): {state.get('total_success', 0)} | Gagal (total): {state.get('total_failed', 0)}\n"
+        f"Sesi Ini: +{runtime_info['session_success']} sukses / {runtime_info['session_failed']} gagal\n\n"
+        f"Sisa Disk VPS: <b>{disk['free_gb']} GB</b> / {disk['total_gb']} GB\n"
+        f"Ukuran Folder Temp: <b>{disk['temp_mb']} MB</b>"
+    )
+
+
+async def send_status_message(app: Application, chat_id: int, text: str) -> None:
+    try:
+        await app.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+    except Exception as exc:
+        logger.warning("Gagal kirim pesan Telegram: %s", exc)
+
+
+async def send_error_screenshot_if_any(app: Application, chat_id: int, caption: str) -> None:
+    if not SEND_ERROR_SCREENSHOT or not ERROR_SCREENSHOT_FILE.exists():
+        return
+    try:
+        with ERROR_SCREENSHOT_FILE.open("rb") as photo:
+            await app.bot.send_photo(chat_id=chat_id, photo=photo, caption=caption[:900])
+    except Exception as exc:
+        logger.warning("Gagal kirim screenshot error: %s", exc)
+
+
+async def run_automation_loop(app: Application, chat_id: int) -> None:
+    state = load_state()
+    profile_url = state.get("tiktok_profile_url", "").strip()
+    caption = state.get("caption", "#fyp #viral #hijab").strip() or "#fyp #viral #hijab"
+    delay_seconds = int(state.get("delay_seconds", 60))
+
+    runtime_info.update(
+        {
+            "running": True,
+            "phase": "scanning",
+            "current_index": 0,
+            "total_in_run": 0,
+            "current_video_id": None,
+            "session_success": 0,
+            "session_failed": 0,
+        }
+    )
+
+    try:
+        await send_status_message(
+            app,
+            chat_id,
+            f"Memindai profile TikTok:\n<code>{html.escape(profile_url)}</code>\nMohon tunggu...",
+        )
+        videos = await asyncio.to_thread(scan_profile_videos, profile_url)
+        update_state(
+            last_scan_total=len(videos),
+            last_scan_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+        if not videos:
+            await send_status_message(app, chat_id, "Tidak ada video ditemukan pada profile tersebut.")
+            return
+
+        uploaded_ids = set(load_state().get("uploaded_ids", []))
+        queue = [v for v in videos if not SKIP_EXISTING or v["id"] not in uploaded_ids]
+        if MAX_VIDEOS_PER_RUN > 0:
+            queue = queue[:MAX_VIDEOS_PER_RUN]
+
+        if not queue:
+            await send_status_message(
+                app,
+                chat_id,
+                f"Semua <b>{len(videos)}</b> video sudah pernah terupload. Gunakan /reset jika ingin mengulang dari awal.",
+            )
+            return
+
+        runtime_info["total_in_run"] = len(queue)
+        await send_status_message(
+            app,
+            chat_id,
+            f"Ditemukan <b>{len(videos)}</b> video total.\n"
+            f"Akan memproses <b>{len(queue)}</b> video (1 per siklus → upload IG → hapus file).\n"
+            f"Caption: <code>{html.escape(caption)}</code>",
+        )
+
+        for idx, video in enumerate(queue, start=1):
+            if stop_event.is_set():
+                await send_status_message(app, chat_id, "Bot dihentikan atas permintaan admin.")
+                break
+
+            vid_id = video["id"]
+            vid_url = video["url"]
+            runtime_info["current_index"] = idx
+            runtime_info["current_video_id"] = vid_id
+
+            success = False
+            last_error = ""
+
+            for attempt in range(1, MAX_RETRIES + 1):
+                if stop_event.is_set():
+                    break
+                video_path: Path | None = None
+                try:
+                    runtime_info["phase"] = f"download ({idx}/{len(queue)})"
+                    video_path, size_mb = await asyncio.to_thread(download_single_video, vid_url, vid_id)
+
+                    runtime_info["phase"] = f"upload IG ({idx}/{len(queue)})"
+                    await upload_video_to_instagram(video_path, caption)
+
+                    mark_uploaded(vid_id)
+                    deleted = False
+                    if AUTO_DELETE_AFTER_UPLOAD:
+                        deleted = safe_delete_video(video_path)
+                        video_path = None
+
+                    runtime_info["session_success"] += 1
+                    success = True
+                    disk = get_disk_summary()
+                    await send_status_message(
+                        app,
+                        chat_id,
+                        f"[{idx}/{len(queue)}] Upload berhasil\n"
+                        f"ID TikTok: <code>{html.escape(str(vid_id))}</code> ({size_mb} MB)\n"
+                        f"File temp dihapus: {'Ya' if deleted else 'Tidak'}\n"
+                        f"Sisa disk: {disk['free_gb']} GB",
+                    )
+                    break
+                except Exception as exc:
+                    last_error = str(exc)
+                    logger.error("Percobaan %d/%d gagal untuk ID=%s: %s", attempt, MAX_RETRIES, vid_id, exc)
+                    if AUTO_DELETE_AFTER_UPLOAD and video_path is not None:
+                        safe_delete_video(video_path)
+                    if attempt < MAX_RETRIES and not stop_event.is_set():
+                        await asyncio.sleep(10)
+
+            if not success and not stop_event.is_set():
+                runtime_info["session_failed"] += 1
+                record_failure(vid_id, vid_url, last_error)
+                await send_status_message(
+                    app,
+                    chat_id,
+                    f"[{idx}/{len(queue)}] Gagal upload ID <code>{html.escape(str(vid_id))}</code>\n"
+                    f"Error: <code>{html.escape(last_error[:300])}</code>",
+                )
+                await send_error_screenshot_if_any(app, chat_id, f"Error screenshot video {vid_id}")
+
+            if idx < len(queue) and not stop_event.is_set():
+                runtime_info["phase"] = f"jeda {delay_seconds}d"
+                for _ in range(delay_seconds):
+                    if stop_event.is_set():
+                        break
+                    await asyncio.sleep(1)
+
+        clear_temp_videos()
+        await send_status_message(
+            app,
+            chat_id,
+            "<b>Siklus Loop Selesai</b>\n"
+            f"Sukses sesi ini: <b>{runtime_info['session_success']}</b>\n"
+            f"Gagal sesi ini: <b>{runtime_info['session_failed']}</b>\n"
+            "Folder penyimpanan sementara sudah dibersihkan.",
+        )
+    except Exception as exc:
+        logger.exception("Kesalahan fatal pada worker loop: %s", exc)
+        await send_status_message(
+            app,
+            chat_id,
+            f"Terjadi error pada loop utama:\n<code>{html.escape(str(exc)[:400])}</code>\n"
+            "Gunakan /errors untuk melihat detail.",
+        )
+    finally:
+        runtime_info["running"] = False
+        runtime_info["phase"] = "idle"
+        runtime_info["current_video_id"] = None
+        stop_event.clear()
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    await update.message.reply_html(
+        "<b>TikGram VPS Bot</b>\n"
+        "Alur otomatis: Scan TikTok → Download 1 video → Upload IG (Playwright + Cookies) → Hapus video → Loop.\n\n"
+        "Pilih tombol di bawah atau ketik perintah:\n"
+        "/setcookies · /setprofile · /setcaption · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
+        reply_markup=main_keyboard(),
+    )
+
+
+async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user:
+        await update.message.reply_html(f"ID Telegram kamu: <code>{user.id}</code>")
+
+
+async def cmd_setcookies(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    uid = update.effective_user.id
+    pending_input[uid] = "cookies"
+    await update.message.reply_html(
+        "Kirimkan cookies Instagram sekarang:\n"
+        "• Paste teks <b>JSON</b> (Cookie-Editor / EditThisCookie), atau\n"
+        "• Upload file <code>.json</code> / <code>.txt</code> (format Netscape).\n"
+        "Ketik /cancel untuk membatalkan."
+    )
+
+
+async def cmd_setprofile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    if not context.args:
+        pending_input[update.effective_user.id] = "profile"
+        await update.message.reply_html(
+            "Kirim link profile TikTok (contoh: <code>https://www.tiktok.com/@username</code>)."
+        )
+        return
+    raw_url = " ".join(context.args)
+    ok, result, username = validate_tiktok_profile_url(raw_url)
+    if not ok:
+        await update.message.reply_html(f"Link tidak valid: {html.escape(result)}")
+        return
+    update_state(tiktok_profile_url=result)
+    await update.message.reply_html(
+        f"Link profile TikTok disimpan: <code>{html.escape(result)}</code> (@{html.escape(username)})"
+    )
+
+
+async def cmd_setcaption(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    if not context.args:
+        pending_input[update.effective_user.id] = "caption"
+        await update.message.reply_html("Kirim caption baru untuk upload Instagram (contoh: <code>#fyp #viral #hijab</code>).")
+        return
+    caption = " ".join(context.args).strip()
+    update_state(caption=caption)
+    await update.message.reply_html(f"Caption diperbarui:\n<code>{html.escape(caption)}</code>")
+
+
+async def cmd_setdelay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_html("Gunakan: <code>/setdelay 60</code> (rentang 10 - 3600 detik).")
+        return
+    delay = max(10, min(3600, int(context.args[0])))
+    update_state(delay_seconds=delay)
+    await update.message.reply_html(f"Jeda antar upload diatur ke <b>{delay} detik</b>.")
+
+
+async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    chat_id = update.effective_chat.id
+    state = load_state()
+    profile_url = state.get("tiktok_profile_url", "").strip()
+    if not profile_url:
+        await context.bot.send_message(chat_id, "Profile TikTok belum diatur. Gunakan /setprofile dulu.")
+        return
+
+    await context.bot.send_message(chat_id, f"Memindai video pada {profile_url} ...")
+    try:
+        videos = await asyncio.to_thread(scan_profile_videos, profile_url)
+        uploaded = set(state.get("uploaded_ids", []))
+        remaining = sum(1 for v in videos if v["id"] not in uploaded)
+        update_state(
+            last_scan_total=len(videos),
+            last_scan_at=datetime.now(timezone.utc).isoformat(),
+        )
+        await context.bot.send_message(
+            chat_id,
+            f"<b>Hasil Scan TikTok</b>\n"
+            f"Total Video: <b>{len(videos)}</b>\n"
+            f"Sudah Terupload: <b>{len(videos) - remaining}</b>\n"
+            f"Belum Terupload: <b>{remaining}</b>",
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        logger.error("Scan gagal: %s", exc)
+        await context.bot.send_message(chat_id, f"Scan gagal: {exc}")
+
+
+async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global worker_task
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    chat_id = update.effective_chat.id
+
+    if runtime_info["running"]:
+        await context.bot.send_message(chat_id, "Bot sedang berjalan. Gunakan /stop untuk menghentikan.")
+        return
+    if not COOKIES_FILE.exists():
+        await context.bot.send_message(chat_id, "Cookies Instagram belum ada. Kirim dulu lewat /setcookies.")
+        return
+    state = load_state()
+    if not state.get("tiktok_profile_url"):
+        await context.bot.send_message(chat_id, "Link profile TikTok belum diatur. Kirim lewat /setprofile.")
+        return
+
+    stop_event.clear()
+    worker_task = asyncio.create_task(run_automation_loop(context.application, chat_id))
+    await context.bot.send_message(chat_id, "Loop otomatis dimulai. Gunakan /report untuk memantau progres.")
+
+
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    if not runtime_info["running"]:
+        await update.effective_chat.send_message("Bot saat ini sedang berhenti.")
+        return
+    stop_event.set()
+    await update.effective_chat.send_message("Perintah berhenti diterima. Menunggu proses aktif selesai...")
+
+
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    await update.effective_chat.send_message(format_report_text(), parse_mode="HTML")
+
+
+async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    text = html.escape(tail_file(BOT_LOG_FILE, 30)[-3500:])
+    await update.effective_chat.send_message(f"<b>30 Baris Log Terbaru</b>\n<pre>{text}</pre>", parse_mode="HTML")
+
+
+async def cmd_errors(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    text = html.escape(tail_file(ERROR_LOG_FILE, 25)[-3500:])
+    await update.effective_chat.send_message(f"<b>Error Logs Terbaru</b>\n<pre>{text}</pre>", parse_mode="HTML")
+    if SEND_ERROR_SCREENSHOT and ERROR_SCREENSHOT_FILE.exists():
+        await send_error_screenshot_if_any(
+            context.application,
+            update.effective_chat.id,
+            "Screenshot terakhir saat terjadi error Playwright.",
+        )
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    if context.args and context.args[0].lower() == "confirm":
+        update_state(uploaded_ids=[], failed_items=[], total_success=0, total_failed=0)
+        removed = clear_temp_videos()
+        await update.message.reply_html(
+            f"Riwayat upload berhasil direset dan {removed} file temp dibersihkan."
+        )
+        return
+    await update.message.reply_html(
+        "Untuk mereset riwayat video terupload, ketik:\n<code>/reset confirm</code>"
+    )
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user:
+        pending_input.pop(update.effective_user.id, None)
+    await update.message.reply_text("Input dibatalkan.")
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    query = update.callback_query
+    await query.answer()
+    action = query.data
+    uid = update.effective_user.id
+
+    if action == "act_cookies":
+        pending_input[uid] = "cookies"
+        await query.message.reply_html(
+            "Silakan paste teks cookies JSON / Netscape atau upload file <code>.json</code> / <code>.txt</code>."
+        )
+    elif action == "act_profile":
+        pending_input[uid] = "profile"
+        await query.message.reply_html("Kirim link profile TikTok (<code>https://www.tiktok.com/@username</code>).")
+    elif action == "act_caption":
+        pending_input[uid] = "caption"
+        await query.message.reply_html("Kirim caption baru (contoh: <code>#fyp #viral #hijab</code>).")
+    elif action == "act_scan":
+        await cmd_scan(update, context)
+    elif action == "act_run":
+        await cmd_run(update, context)
+    elif action == "act_stop":
+        await cmd_stop(update, context)
+    elif action == "act_report":
+        await cmd_report(update, context)
+    elif action == "act_errors":
+        await cmd_errors(update, context)
+    elif action == "act_logs":
+        await cmd_logs(update, context)
+
+
+async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    uid = update.effective_user.id
+    mode = pending_input.get(uid)
+    if not mode or not update.message or not update.message.text:
+        return
+
+    text = update.message.text.strip()
+    if mode == "cookies":
+        ok, msg, count = parse_and_save_cookies(text)
+        pending_input.pop(uid, None)
+        await update.message.reply_html(
+            f"{html.escape(msg)} (Cookie IG tersimpan: <b>{count}</b>)" if ok else f"Gagal: {html.escape(msg)}"
+        )
+    elif mode == "profile":
+        ok, result, username = validate_tiktok_profile_url(text)
+        if not ok:
+            await update.message.reply_html(f"Link tidak valid: {html.escape(result)}")
+            return
+        pending_input.pop(uid, None)
+        update_state(tiktok_profile_url=result)
+        await update.message.reply_html(
+            f"Link profile TikTok tersimpan: <code>{html.escape(result)}</code> (@{html.escape(username)})"
+        )
+    elif mode == "caption":
+        pending_input.pop(uid, None)
+        update_state(caption=text)
+        await update.message.reply_html(f"Caption tersimpan:\n<code>{html.escape(text)}</code>")
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    doc = update.message.document
+    if not doc:
+        return
+    if doc.file_size and doc.file_size > 1_000_000:
+        await update.message.reply_text("Ukuran file terlalu besar (maks 1 MB).")
+        return
+
+    file = await doc.get_file()
+    data = await file.download_as_bytearray()
+    raw_text = data.decode("utf-8", errors="replace")
+
+    ok, msg, count = parse_and_save_cookies(raw_text)
+    pending_input.pop(update.effective_user.id, None)
+    await update.message.reply_html(
+        f"{html.escape(msg)} (Cookie IG tersimpan: <b>{count}</b>)" if ok else f"Gagal: {html.escape(msg)}"
+    )
+
+
+def main() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        raise SystemExit("TELEGRAM_BOT_TOKEN belum diisi pada file .env.")
+
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("setcookies", cmd_setcookies))
+    app.add_handler(CommandHandler("setprofile", cmd_setprofile))
+    app.add_handler(CommandHandler("setcaption", cmd_setcaption))
+    app.add_handler(CommandHandler("setdelay", cmd_setdelay))
+    app.add_handler(CommandHandler("scan", cmd_scan))
+    app.add_handler(CommandHandler("run", cmd_run))
+    app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("report", cmd_report))
+    app.add_handler(CommandHandler("logs", cmd_logs))
+    app.add_handler(CommandHandler("errors", cmd_errors))
+    app.add_handler(CommandHandler("reset", cmd_reset))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
+
+    logger.info("TikGram VPS Bot siap menerima perintah Telegram...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()

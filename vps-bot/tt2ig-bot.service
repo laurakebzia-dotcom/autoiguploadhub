@@ -1,0 +1,18 @@
+[Unit]
+Description=TikGram VPS Auto Upload Bot (TikTok to Instagram)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tikgram-bot
+ExecStart=/opt/tikgram-bot/.venv/bin/python /opt/tikgram-bot/bot.py
+Restart=always
+RestartSec=10
+EnvironmentFile=/opt/tikgram-bot/.env
+StandardOutput=journal
+StandardError=journal
+MemoryMax=1200M
+
+[Install]
+WantedBy=multi-user.target
