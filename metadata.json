@@ -1,0 +1,6 @@
+{
+  "name": "TikGram VPS Bot",
+  "description": "Konfigurasi, simulator kontrol Telegram, dan generator paket bot VPS otomatis TikTok ke Instagram dengan Playwright Chromium dan login cookies.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
