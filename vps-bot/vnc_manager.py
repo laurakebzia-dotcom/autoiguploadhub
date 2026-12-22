@@ -126,17 +126,26 @@ def _start_cloudflared_tunnel(port: int) -> tuple[subprocess.Popen, str] | tuple
     log_file = log_path.open("w+", encoding="utf-8")
 
     proc = subprocess.Popen(
-        [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        [
+            cf_bin,
+            "tunnel",
+            "--protocol",
+            "http2",
+            "--url",
+            f"http://127.0.0.1:{port}",
+            "--no-autoupdate",
+        ],
         stdout=log_file,
         stderr=subprocess.STDOUT,
         shell=False,
     )
     log_file.close()
 
-    # Tunggu URL *.trycloudflare.com muncul (maks 18 detik)
+    # Tunggu URL *.trycloudflare.com muncul lalu cek koneksi edge Cloudflare (maks 22 detik)
     import time
 
-    deadline = time.monotonic() + 18.0
+    deadline = time.monotonic() + 22.0
+    found_url: str | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             break
@@ -144,10 +153,17 @@ def _start_cloudflared_tunnel(port: int) -> tuple[subprocess.Popen, str] | tuple
             content = log_path.read_text(encoding="utf-8", errors="ignore")
             match = TRYCLOUDFLARE_RE.search(content)
             if match:
-                return proc, match.group(0)
+                found_url = match.group(0)
+                if "Registered tunnel connection" in content:
+                    time.sleep(2.0)
+                    return proc, found_url
         except OSError:
             pass
         time.sleep(0.6)
+
+    if found_url and proc.poll() is None:
+        time.sleep(3.0)
+        return proc, found_url
 
     _terminate_proc(proc)
     return None, None
@@ -302,11 +318,11 @@ class VncBrowserSession:
                     self._procs.append(cf_proc)
 
             if tunnel_url:
-                self.url = f"{tunnel_url}/vnc.html?autoconnect=true&resize=scale"
+                self.url = f"{tunnel_url}/vnc.html?autoconnect=true&resize=scale&path=websockify"
                 logger.info("Sesi VNC HTTPS aktif lewat Cloudflare Tunnel: %s", tunnel_url)
             else:
                 public_host = await asyncio.to_thread(_detect_public_ip)
-                self.url = f"http://{public_host}:{VNC_PORT}/vnc.html?autoconnect=true&resize=scale"
+                self.url = f"http://{public_host}:{VNC_PORT}/vnc.html?autoconnect=true&resize=scale&path=websockify"
                 logger.info("Sesi VNC HTTP aktif pada port %d (host=%s).", VNC_PORT, public_host)
 
             self.active = True
