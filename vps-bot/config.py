@@ -36,6 +36,14 @@ def _parse_int(name: str, default: int, minimum: int, maximum: int) -> int:
         return default
 
 
+def _parse_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    try:
+        val = float(os.getenv(name, str(default)).strip())
+        return max(minimum, min(maximum, val))
+    except ValueError:
+        return default
+
+
 def _parse_admin_ids(raw: str) -> set[int]:
     ids: set[int] = set()
     for part in raw.split(","):
@@ -49,6 +57,10 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_ADMIN_IDS = _parse_admin_ids(os.getenv("ALLOWED_ADMIN_IDS", ""))
 DEFAULT_TIKTOK_PROFILE = os.getenv("TIKTOK_PROFILE_URL", "").strip()
 DEFAULT_CAPTION = os.getenv("DEFAULT_CAPTION", "#fyp #viral #hijab").strip() or "#fyp #viral #hijab"
+
+WATERMARK_ENABLED = _parse_bool("WATERMARK_ENABLED", True)
+WATERMARK_TEXT = os.getenv("WATERMARK_TEXT", "tele@cari_pcr_online").strip()
+WATERMARK_OPACITY = _parse_float("WATERMARK_OPACITY", 0.30, 0.05, 1.0)
 
 DELAY_SECONDS = _parse_int("DELAY_SECONDS", 60, 10, 3600)
 MAX_RETRIES = _parse_int("MAX_RETRIES", 2, 1, 5)

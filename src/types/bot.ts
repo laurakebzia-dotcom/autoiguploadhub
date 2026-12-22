@@ -5,6 +5,9 @@ export interface BotConfig {
   adminUserIds: string;
   tiktokProfileUrl: string;
   caption: string;
+  watermarkEnabled: boolean;
+  watermarkText: string;
+  watermarkOpacity: number;
   delaySeconds: number;
   maxRetries: number;
   headless: boolean;

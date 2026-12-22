@@ -41,7 +41,12 @@ from storage import (
     tail_file,
     update_state,
 )
-from tiktok_service import download_single_video, scan_profile_videos, validate_tiktok_profile_url
+from tiktok_service import (
+    apply_watermark,
+    download_single_video,
+    scan_profile_videos,
+    validate_tiktok_profile_url,
+)
 
 logger = setup_logging()
 
@@ -110,6 +115,7 @@ def main_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("Error Logs", callback_data="act_errors"),
             ],
             [
+                InlineKeyboardButton("Watermark", callback_data="act_watermark"),
                 InlineKeyboardButton("Log Aktivitas", callback_data="act_logs"),
             ],
         ]
@@ -125,12 +131,18 @@ def format_report_text() -> str:
     total_scan = int(state.get("last_scan_total", 0))
     remaining = max(0, total_scan - uploaded_count)
 
+    wm_enabled = bool(state.get("watermark_enabled", True))
+    wm_text = str(state.get("watermark_text", "tele@cari_pcr_online") or "").strip()
+    wm_pct = int(round(float(state.get("watermark_opacity", 0.30)) * 100))
+    wm_label = f"{html.escape(wm_text)} ({wm_pct}%)" if (wm_enabled and wm_text) else "Nonaktif"
+
     return (
         "<b>Report TikGram VPS Bot</b>\n"
         f"Status: <b>{status_label}</b> ({html.escape(str(runtime_info['phase']))})\n"
         f"Cookies IG: {cookies_ready}\n"
         f"Profile TikTok: {html.escape(str(state.get('tiktok_profile_url') or '-'))}\n"
         f"Caption: <code>{html.escape(str(state.get('caption')))}</code>\n"
+        f"Watermark: <code>{wm_label}</code>\n"
         f"Jeda Upload: {state.get('delay_seconds')} detik\n\n"
         f"Total Video (Scan terakhir): <b>{total_scan}</b>\n"
         f"Sudah Terupload: <b>{uploaded_count}</b>\n"
@@ -163,6 +175,9 @@ async def run_automation_loop(app: Application, chat_id: int) -> None:
     state = load_state()
     profile_url = state.get("tiktok_profile_url", "").strip()
     caption = state.get("caption", "#fyp #viral #hijab").strip() or "#fyp #viral #hijab"
+    wm_enabled = bool(state.get("watermark_enabled", True))
+    wm_text = str(state.get("watermark_text", "tele@cari_pcr_online") or "").strip()
+    wm_opacity = float(state.get("watermark_opacity", 0.30))
     delay_seconds = int(state.get("delay_seconds", 60))
 
     runtime_info.update(
@@ -235,6 +250,12 @@ async def run_automation_loop(app: Application, chat_id: int) -> None:
                 try:
                     runtime_info["phase"] = f"download ({idx}/{len(queue)})"
                     video_path, size_mb = await asyncio.to_thread(download_single_video, vid_url, vid_id)
+
+                    if wm_enabled and wm_text:
+                        runtime_info["phase"] = f"watermark ({idx}/{len(queue)})"
+                        video_path, size_mb = await asyncio.to_thread(
+                            apply_watermark, video_path, wm_text, wm_opacity
+                        )
 
                     runtime_info["phase"] = f"upload IG ({idx}/{len(queue)})"
                     await upload_video_to_instagram(video_path, caption)
@@ -315,7 +336,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "<b>TikGram VPS Bot</b>\n"
         "Alur otomatis: Scan TikTok → Download 1 video → Upload IG (Playwright + Cookies) → Hapus video → Loop.\n\n"
         "Pilih tombol di bawah atau ketik perintah:\n"
-        "/setcookies · /setprofile · /setcaption · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
+        "/setcookies · /setprofile · /setcaption · /setwatermark · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
         reply_markup=main_keyboard(),
     )
 
@@ -372,6 +393,27 @@ async def cmd_setcaption(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     caption = " ".join(context.args).strip()
     update_state(caption=caption)
     await update.message.reply_html(f"Caption diperbarui:\n<code>{html.escape(caption)}</code>")
+
+
+async def cmd_setwatermark(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    if not context.args:
+        pending_input[update.effective_user.id] = "watermark"
+        await update.message.reply_html(
+            "Kirim teks watermark tengah video (contoh: <code>tele@cari_pcr_online</code>), atau ketik <code>off</code> untuk mematikan."
+        )
+        return
+    raw = " ".join(context.args).strip()
+    if raw.lower() in ("off", "none", "nonaktif"):
+        update_state(watermark_enabled=False)
+        await update.message.reply_html("Watermark video dinonaktifkan.")
+    else:
+        update_state(watermark_enabled=True, watermark_text=raw[:80])
+        await update.message.reply_html(
+            f"Watermark tengah diperbarui: <code>{html.escape(raw[:80])}</code> (30% transparan)."
+        )
 
 
 async def cmd_setdelay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -524,6 +566,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif action == "act_caption":
         pending_input[uid] = "caption"
         await query.message.reply_html("Kirim caption baru (contoh: <code>#fyp #viral #hijab</code>).")
+    elif action == "act_watermark":
+        pending_input[uid] = "watermark"
+        await query.message.reply_html(
+            "Kirim teks watermark tengah video (contoh: <code>tele@cari_pcr_online</code>), atau ketik <code>off</code> untuk mematikan."
+        )
     elif action == "act_scan":
         await cmd_scan(update, context)
     elif action == "act_run":
@@ -567,6 +614,14 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         pending_input.pop(uid, None)
         update_state(caption=text)
         await update.message.reply_html(f"Caption tersimpan:\n<code>{html.escape(text)}</code>")
+    elif mode == "watermark":
+        pending_input.pop(uid, None)
+        if text.lower() in ("off", "none", "nonaktif"):
+            update_state(watermark_enabled=False)
+            await update.message.reply_html("Watermark video dinonaktifkan.")
+        else:
+            update_state(watermark_enabled=True, watermark_text=text[:80])
+            await update.message.reply_html(f"Watermark tersimpan: <code>{html.escape(text[:80])}</code>")
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -601,6 +656,7 @@ def main() -> None:
     app.add_handler(CommandHandler("setcookies", cmd_setcookies))
     app.add_handler(CommandHandler("setprofile", cmd_setprofile))
     app.add_handler(CommandHandler("setcaption", cmd_setcaption))
+    app.add_handler(CommandHandler("setwatermark", cmd_setwatermark))
     app.add_handler(CommandHandler("setdelay", cmd_setdelay))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("run", cmd_run))

@@ -300,6 +300,62 @@ export function ConfigTab({
               ))}
             </div>
           </div>
+
+          {/* Watermark Tengah Video */}
+          <div className="lg:col-span-2 pt-4 border-t border-slate-100 grid grid-cols-1 md:grid-cols-12 gap-5 items-end">
+            <div className="md:col-span-6 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="wm-text" className="block text-sm font-medium text-slate-800">
+                  Watermark Tengah Video (FFmpeg)
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.watermarkEnabled}
+                    onChange={(e) => onChangeConfig({ watermarkEnabled: e.target.checked })}
+                    className="w-4 h-4 accent-[#1D4ED8] rounded"
+                  />
+                  Aktifkan watermark
+                </label>
+              </div>
+              <input
+                id="wm-text"
+                type="text"
+                disabled={!config.watermarkEnabled}
+                value={config.watermarkText}
+                onChange={(e) => onChangeConfig({ watermarkText: e.target.value })}
+                placeholder="tele@cari_pcr_online"
+                className="w-full h-10 px-3 text-sm font-mono bg-white border border-slate-300 rounded-lg disabled:bg-slate-100 disabled:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20 focus:border-[#1D4ED8]"
+              />
+            </div>
+            <div className="md:col-span-3 space-y-2">
+              <label htmlFor="wm-opacity" className="flex items-center justify-between text-xs font-medium text-slate-600">
+                <span>Transparansi</span>
+                <span className="font-mono tabular-nums text-slate-900">
+                  {Math.round(config.watermarkOpacity * 100)}%
+                </span>
+              </label>
+              <input
+                id="wm-opacity"
+                type="range"
+                min={0.1}
+                max={1}
+                step={0.05}
+                disabled={!config.watermarkEnabled}
+                value={config.watermarkOpacity}
+                onChange={(e) => onChangeConfig({ watermarkOpacity: Number(e.target.value) })}
+                className="w-full h-10 accent-[#1D4ED8]"
+              />
+            </div>
+            <div className="md:col-span-3 h-10 px-3 rounded-lg bg-[#0F172A] flex items-center justify-center overflow-hidden">
+              <span
+                className="font-sans text-xs font-bold tracking-wide text-white whitespace-nowrap select-none"
+                style={{ opacity: config.watermarkEnabled ? config.watermarkOpacity : 0 }}
+              >
+                {config.watermarkText || 'tele@cari_pcr_online'}
+              </span>
+            </div>
+          </div>
         </div>
       </section>
 

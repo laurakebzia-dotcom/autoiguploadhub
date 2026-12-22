@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from pathlib import Path
 
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError, async_playwright
@@ -8,6 +9,11 @@ from config import ERROR_SCREENSHOT_FILE, HEADLESS, UPLOAD_MODE, USER_AGENT
 from storage import load_cookies
 
 logger = logging.getLogger("tikgram.instagram")
+
+CREATE_NAME_RE = re.compile(
+    r"^(create|new\s*post|create\s*post|buat|postingan\s*baru|buat\s*postingan|unggah|upload)$",
+    re.IGNORECASE,
+)
 
 
 async def _dismiss_popups(page: Page) -> None:
@@ -26,14 +32,14 @@ async def _dismiss_popups(page: Page) -> None:
     for label in labels:
         try:
             btn = page.get_by_role("button", name=label, exact=True).first
-            if await btn.is_visible(timeout=1200):
+            if await btn.is_visible(timeout=900):
                 await btn.click()
-                await page.wait_for_timeout(500)
+                await page.wait_for_timeout(400)
         except Exception:
             continue
 
 
-async def _click_first_visible(page: Page, selectors: list[str], timeout_ms: int = 8000) -> bool:
+async def _click_first_visible(page: Page, selectors: list[str], timeout_ms: int = 5000) -> bool:
     for selector in selectors:
         try:
             loc = page.locator(selector).first
@@ -43,6 +49,188 @@ async def _click_first_visible(page: Page, selectors: list[str], timeout_ms: int
         except Exception:
             continue
     return False
+
+
+async def _is_upload_ui_visible(page: Page) -> bool:
+    """Cek apakah dialog upload atau submenu Post/Reel sudah muncul setelah klik Create."""
+    try:
+        if await page.locator('input[type="file"]').count() > 0:
+            return True
+    except Exception:
+        pass
+    checks = [
+        'div[role="dialog"]:has-text("Select from computer")',
+        'div[role="dialog"]:has-text("Pilih dari komputer")',
+        'div[role="dialog"]:has-text("Create new post")',
+        'div[role="dialog"]:has-text("Buat postingan baru")',
+        'div[role="dialog"]:has-text("Drag photos and videos")',
+        'span:text-is("Post")',
+        'span:text-is("Postingan")',
+        'div[role="menuitem"]:has-text("Post")',
+        'div[role="menuitem"]:has-text("Postingan")',
+    ]
+    for sel in checks:
+        try:
+            if await page.locator(sel).first.is_visible(timeout=600):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _dump_nav_labels(page: Page) -> str:
+    """Ambil daftar aria-label, title SVG, dan teks di sidebar kiri untuk diagnostik."""
+    try:
+        labels = await page.evaluate(
+            """() => {
+                const items = [];
+                const seen = new Set();
+                const els = document.querySelectorAll('a, button, div[role="button"], svg[aria-label]');
+                for (const el of els) {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width === 0 || rect.height === 0 || rect.left > 280) continue;
+                    const aria = el.getAttribute('aria-label') || '';
+                    const svg = el.querySelector('svg[aria-label]');
+                    const svgAria = svg ? (svg.getAttribute('aria-label') || '') : '';
+                    const title = el.querySelector('svg title');
+                    const titleText = title ? (title.textContent || '').trim() : '';
+                    const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 30);
+                    const label = [aria, svgAria, titleText, txt].filter(Boolean).join(' / ');
+                    if (label && !seen.has(label)) {
+                        seen.add(label);
+                        items.push(label);
+                    }
+                }
+                return items.slice(0, 20);
+            }"""
+        )
+        return ", ".join(labels) if labels else "(kosong)"
+    except Exception:
+        return "(gagal membaca sidebar)"
+
+
+async def _open_create_dialog(page: Page) -> None:
+    """Cari dan klik tombol Create / New post pada berbagai variasi UI Instagram Web (termasuk UI 2026 Creator)."""
+    if await _is_upload_ui_visible(page):
+        return
+
+    # 1. Selector eksplisit (Bahasa Inggris + Indonesia + svg title)
+    explicit_selectors = [
+        'svg[aria-label="New post"]',
+        'svg[aria-label="New Post"]',
+        'svg[aria-label="Create"]',
+        'svg[aria-label="Create post"]',
+        'svg[aria-label="Postingan baru"]',
+        'svg[aria-label="Buat"]',
+        'svg[aria-label="Buat postingan"]',
+        'a:has(svg[aria-label="New post"])',
+        'a:has(svg[aria-label="Create"])',
+        'a:has(svg[aria-label="Postingan baru"])',
+        'a:has(svg[aria-label="Buat"])',
+        'div[role="button"]:has(svg[aria-label="New post"])',
+        'div[role="button"]:has(svg[aria-label="Create"])',
+        'div[role="button"]:has(svg[aria-label="Postingan baru"])',
+        'div[role="button"]:has(svg[aria-label="Buat"])',
+        '[aria-label="New post"]',
+        '[aria-label="Create"]',
+        '[aria-label="Postingan baru"]',
+        '[aria-label="Buat"]',
+        'span:text-is("Create")',
+        'span:text-is("Buat")',
+        'span:text-is("New post")',
+        'span:text-is("Postingan baru")',
+    ]
+
+    for selector in explicit_selectors:
+        try:
+            loc = page.locator(selector).first
+            if await loc.is_visible(timeout=1000):
+                await loc.click()
+                await page.wait_for_timeout(1200)
+                if await _is_upload_ui_visible(page):
+                    logger.info("Tombol Create ditemukan lewat selector: %s", selector)
+                    return
+        except Exception:
+            continue
+
+    # 2. Role-based accessible name regex
+    for role in ("link", "button"):
+        try:
+            loc = page.get_by_role(role, name=CREATE_NAME_RE).first
+            if await loc.is_visible(timeout=1200):
+                await loc.click()
+                await page.wait_for_timeout(1200)
+                if await _is_upload_ui_visible(page):
+                    logger.info("Tombol Create ditemukan lewat role=%s", role)
+                    return
+        except Exception:
+            continue
+
+    # 3. SVG <title> match di sidebar kiri
+    try:
+        clicked_title = await page.evaluate(
+            """() => {
+                const titles = Array.from(document.querySelectorAll('svg title'));
+                for (const t of titles) {
+                    const txt = (t.textContent || '').trim().toLowerCase();
+                    if (['create', 'new post', 'create post', 'buat', 'postingan baru'].includes(txt)) {
+                        const target = t.closest('a, button, div[role="button"], span');
+                        if (target) {
+                            target.click();
+                            return txt;
+                        }
+                    }
+                }
+                return null;
+            }"""
+        )
+        if clicked_title:
+            await page.wait_for_timeout(1200)
+            if await _is_upload_ui_visible(page):
+                logger.info("Tombol Create ditemukan lewat SVG title: %s", clicked_title)
+                return
+    except Exception:
+        pass
+
+    # 4. Fallback struktur UI Instagram 2026 Creator (ikon tepat di bawah avatar profil pada rail kiri)
+    try:
+        coords = await page.evaluate(
+            """() => {
+                const clickables = Array.from(document.querySelectorAll('a, button, div[role="button"]'))
+                    .map((el) => ({ el, rect: el.getBoundingClientRect() }))
+                    .filter(({ rect }) => rect.width >= 20 && rect.height >= 20 && rect.left < 240 && rect.top > 80);
+
+                // Cari posisi Y avatar profil (biasanya berisi img di area tengah rail kiri)
+                const avatarItem = clickables.find(({ el, rect }) =>
+                    rect.top > 220 && rect.top < 620 && el.querySelector('img')
+                );
+                if (!avatarItem) return null;
+
+                // Cari tombol ikon pertama DI BAWAH avatar profil (dengan jarak >= 35px, bukan hamburger menu paling bawah)
+                const candidates = clickables
+                    .filter(({ rect }) => rect.top > avatarItem.rect.bottom + 10 && rect.top < window.innerHeight - 90)
+                    .sort((a, b) => a.rect.top - b.rect.top);
+
+                if (!candidates.length) return null;
+                const target = candidates[0].rect;
+                return { x: target.left + target.width / 2, y: target.top + target.height / 2 };
+            }"""
+        )
+        if coords:
+            logger.info("Mencoba klik ikon Create pada posisi rail kiri Creator (%.0f, %.0f)", coords["x"], coords["y"])
+            await page.mouse.click(coords["x"], coords["y"])
+            await page.wait_for_timeout(1500)
+            if await _is_upload_ui_visible(page):
+                logger.info("Tombol Create berhasil dibuka lewat fallback posisi Creator rail.")
+                return
+    except Exception as exc:
+        logger.warning("Fallback posisi Creator rail gagal: %s", exc)
+
+    discovered = await _dump_nav_labels(page)
+    raise RuntimeError(
+        f"Tombol 'Create / New post' tidak ditemukan di halaman Instagram. "
+        f"Label sidebar terdeteksi: {discovered[:450]}"
+    )
 
 
 async def _assert_logged_in(page: Page) -> None:
@@ -66,6 +254,34 @@ async def _save_error_screenshot(page: Page) -> None:
         logger.warning("Gagal menyimpan screenshot error: %s", exc)
 
 
+async def _attach_video_file(page: Page, video_path: Path) -> None:
+    """Masukkan file video MP4 ke input[type=file] atau lewat tombol Select from computer."""
+    file_input = page.locator('input[type="file"]').first
+    try:
+        await file_input.wait_for(state="attached", timeout=8000)
+        await file_input.set_input_files(str(video_path))
+        logger.info("File video dikirim langsung ke input[type=file].")
+        return
+    except Exception:
+        pass
+
+    # Fallback: klik tombol "Select from computer" / "Pilih dari komputer"
+    for label in ("Select from computer", "Pilih dari komputer", "Select From Computer"):
+        try:
+            btn = page.get_by_role("button", name=label).first
+            if await btn.is_visible(timeout=3000):
+                async with page.expect_file_chooser(timeout=10000) as fc_info:
+                    await btn.click()
+                chooser = await fc_info.value
+                await chooser.set_files(str(video_path))
+                logger.info("File video dikirim lewat file chooser (%s).", label)
+                return
+        except Exception:
+            continue
+
+    raise RuntimeError("Kolom upload file video tidak muncul setelah membuka dialog Create.")
+
+
 async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
     """Upload 1 file video ke Instagram menggunakan Chromium Playwright & login cookies."""
     if not video_path.exists():
@@ -86,12 +302,13 @@ async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
-                "--window-size=1280,900",
+                "--window-size=1480,900",
             ],
         )
 
+        # Viewport 1480px agar sidebar kiri Instagram melebar & menampilkan label teks "Create"
         context = await browser.new_context(
-            viewport={"width": 1280, "height": 900},
+            viewport={"width": 1480, "height": 900},
             user_agent=USER_AGENT,
             locale="en-US",
         )
@@ -102,45 +319,35 @@ async def upload_video_to_instagram(video_path: Path, caption: str) -> None:
             page.set_default_timeout(20000)
 
             await page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_timeout(3500)
+            await page.wait_for_timeout(4500)
             await _assert_logged_in(page)
             await _dismiss_popups(page)
 
-            # 1. Klik tombol Create / New post / Buat
-            opened = await _click_first_visible(
-                page,
-                [
-                    'svg[aria-label="New post"]',
-                    'svg[aria-label="Postingan baru"]',
-                    'a:has(svg[aria-label="New post"])',
-                    'span:text-is("Create")',
-                    'span:text-is("Buat")',
-                    '[aria-label="Create"]',
-                ],
-                timeout_ms=10000,
-            )
-            if not opened:
-                raise RuntimeError("Tombol 'Create / New post' tidak ditemukan di halaman Instagram.")
-            await page.wait_for_timeout(1500)
-
-            await _click_first_visible(
-                page,
-                [
-                    'span:text-is("Post")',
-                    'span:text-is("Postingan")',
-                    'div[role="menuitem"]:has-text("Post")',
-                ],
-                timeout_ms=2500,
-            )
+            # 1. Buka dialog Create / New post
+            await _open_create_dialog(page)
             await page.wait_for_timeout(1200)
 
-            # 2. Attach file video MP4 ke input[type="file"]
-            file_input = page.locator('input[type="file"]').first
-            await file_input.wait_for(state="attached", timeout=15000)
-            await file_input.set_input_files(str(video_path))
-            logger.info("File video dikirim ke dialog upload Instagram.")
-            await page.wait_for_timeout(3500)
+            # Jika muncul submenu (Post / Live video / Ad / Reel), pilih Post
+            if await page.locator('input[type="file"]').count() == 0:
+                await _click_first_visible(
+                    page,
+                    [
+                        'div[role="menuitem"]:has-text("Post")',
+                        'div[role="menuitem"]:has-text("Postingan")',
+                        'a:has-text("Post")',
+                        'span:text-is("Post")',
+                        'span:text-is("Postingan")',
+                        'div[role="button"]:has-text("Post")',
+                    ],
+                    timeout_ms=3000,
+                )
+                await page.wait_for_timeout(1500)
 
+            # 2. Attach file video MP4
+            await _attach_video_file(page, video_path)
+            await page.wait_for_timeout(4000)
+
+            # Tutup popup "Video posts are now shared as reels"
             await _dismiss_popups(page)
 
             if UPLOAD_MODE == "reels_or_post":

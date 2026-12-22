@@ -27,6 +27,7 @@ const COMMAND_DOCS = [
   { cmd: '/setcookies', desc: 'Input cookies Instagram via teks JSON atau file .json / .txt' },
   { cmd: '/setprofile <url>', desc: 'Atur link profile TikTok target' },
   { cmd: '/setcaption <teks>', desc: 'Ubah caption upload (default #fyp #viral #hijab)' },
+  { cmd: '/setwatermark <teks>', desc: 'Ubah watermark tengah video (default tele@cari_pcr_online, 30%)' },
   { cmd: '/setdelay <detik>', desc: 'Atur jeda antar upload (10 - 3600 detik)' },
   { cmd: '/scan', desc: 'Hitung jumlah total video di profile TikTok' },
   { cmd: '/run', desc: 'Mulai loop otomatis (Download 1 → Upload IG → Hapus file)' },

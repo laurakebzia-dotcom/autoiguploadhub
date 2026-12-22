@@ -15,6 +15,9 @@ from config import (
     DELAY_SECONDS,
     STATE_FILE,
     TEMP_DIR,
+    WATERMARK_ENABLED,
+    WATERMARK_OPACITY,
+    WATERMARK_TEXT,
 )
 
 logger = logging.getLogger("tikgram.storage")
@@ -25,6 +28,9 @@ def _default_state() -> dict[str, Any]:
     return {
         "tiktok_profile_url": DEFAULT_TIKTOK_PROFILE,
         "caption": DEFAULT_CAPTION,
+        "watermark_enabled": WATERMARK_ENABLED,
+        "watermark_text": WATERMARK_TEXT,
+        "watermark_opacity": WATERMARK_OPACITY,
         "delay_seconds": DELAY_SECONDS,
         "uploaded_ids": [],
         "failed_items": [],
