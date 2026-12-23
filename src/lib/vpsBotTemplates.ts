@@ -8,6 +8,10 @@ import tiktokPy from '../../vps-bot/tiktok_service.py?raw';
 import systemdTemplate from '../../vps-bot/tt2ig-bot.service?raw';
 import vncManagerPy from '../../vps-bot/vnc_manager.py?raw';
 import setupVncSh from '../../vps-bot/setup_vnc.sh?raw';
+import downloaderPy from '../../vps-bot/downloader.py?raw';
+import uploaderPy from '../../vps-bot/uploader.py?raw';
+import mainPy from '../../vps-bot/main.py?raw';
+import ecosystemCjs from '../../vps-bot/ecosystem.config.cjs?raw';
 import { BotConfig, GeneratedFile } from '../types/bot';
 
 function sanitizePosixPath(input: string): string {
@@ -56,19 +60,35 @@ TIKTOK_PROFILE_URL="${safeProfile}"
 # Caption Instagram default (bisa diubah lewat Telegram /setcaption)
 DEFAULT_CAPTION="${safeCaption}"
 
+# Daftar profil TikTok untuk pipeline multi-profil (pisahkan dengan koma)
+TIKTOK_PROFILE_URLS="https://www.tiktok.com/@vidio_tobrut,https://www.tiktok.com/@pesonatobruthyper206,https://www.tiktok.com/@rennwkwk2"
+
+# Downloader & Processing FFmpeg
+DOWNLOAD_BACKEND="yt_dlp"
+MAX_SCAN_PER_PROFILE="30"
+FFMPEG_NORMALIZE_9_16="false"
+
 # Watermark tengah video (FFmpeg drawtext, default 30% transparan)
 WATERMARK_ENABLED="${config.watermarkEnabled ? 'true' : 'false'}"
 WATERMARK_TEXT="${safeWatermark}"
 WATERMARK_OPACITY="${safeOpacity}"
 
 # Pengaturan loop & penyimpanan VPS
-DELAY_SECONDS="${Math.max(10, Math.min(3600, Math.floor(config.delaySeconds || 60)))}"
-MAX_RETRIES="${Math.max(1, Math.min(5, Math.floor(config.maxRetries || 2)))}"
+DELAY_SECONDS="${Math.max(5, Math.min(3600, Math.floor(config.delaySeconds || 20)))}"
+PIPELINE_POLL_INTERVAL="900"
+MAX_RETRIES="${Math.max(1, Math.min(6, Math.floor(config.maxRetries || 3)))}"
+RETRY_BACKOFF_BASE="5"
 MAX_VIDEOS_PER_RUN="${Math.max(0, Math.min(1000, Math.floor(config.maxVideosPerRun || 0)))}"
 HEADLESS="${config.headless ? 'true' : 'false'}"
 USE_PERSISTENT_PROFILE="true"
 AUTO_DELETE_AFTER_UPLOAD="${config.autoDelete ? 'true' : 'false'}"
+UPLOAD_BACKEND="auto"
 UPLOAD_MODE="${config.uploadMode === 'post_only' ? 'post_only' : 'reels_or_post'}"
+IG_GRAPH_API_VERSION="v21.0"
+IG_GRAPH_BASE_URL="https://graph.facebook.com"
+IG_GRAPH_ACCESS_TOKEN=""
+IG_USER_ID=""
+PUBLIC_VIDEO_BASE_URL=""
 SEND_ERROR_SCREENSHOT="${config.includeErrorScreenshot ? 'true' : 'false'}"
 SKIP_EXISTING="${config.skipExisting ? 'true' : 'false'}"
 
@@ -126,10 +146,38 @@ sudo journalctl -u tt2ig-bot -f
 
   return [
     {
+      path: 'main.py',
+      language: 'python',
+      title: 'Pipeline End-to-End Runner',
+      description: 'Orkestrasi scan multi-profil, SQLite dedup, jeda tepat 20 detik, safe delete, CLI/loop/status/bot.',
+      content: mainPy,
+    },
+    {
+      path: 'downloader.py',
+      language: 'python',
+      title: 'Multi-Profile Downloader & SQLite',
+      description: 'Simpan metadata (id, author, caption, url, path) ke SQLite dan normalisasi FFmpeg 9:16 opsional.',
+      content: downloaderPy,
+    },
+    {
+      path: 'uploader.py',
+      language: 'python',
+      title: 'Reels Uploader (Graph API + VNC)',
+      description: 'Prioritaskan Meta Graph API (resumable/URL + backoff retry) dengan fallback sesi VNC Playwright.',
+      content: uploaderPy,
+    },
+    {
+      path: 'ecosystem.config.cjs',
+      language: 'text',
+      title: 'Konfigurasi PM2',
+      description: 'Menjalankan pipeline --loop dan bot Telegram via PM2.',
+      content: ecosystemCjs,
+    },
+    {
       path: 'bot.py',
       language: 'python',
       title: 'Telegram Bot & Loop Controller',
-      description: 'Mengatur perintah Telegram, input cookies, scan, watermark, start/stop loop, report, dan error logs.',
+      description: 'Mengatur perintah Telegram (/vnc, /stopvnc, /pipeline, /pstatus), cookies, scan, watermark, dan logs.',
       content: botPy,
     },
     {

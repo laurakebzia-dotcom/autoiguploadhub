@@ -27,14 +27,17 @@ from config import (
     SEND_ERROR_SCREENSHOT,
     SKIP_EXISTING,
     TELEGRAM_BOT_TOKEN,
+    TIKTOK_PROFILE_URLS,
     setup_logging,
 )
+from downloader import PipelineStore
 from instagram_uploader import (
     BrowserLoginSession,
     clear_browser_profile,
     has_saved_browser_profile,
     upload_video_to_instagram,
 )
+from main import run_pipeline_once
 from storage import (
     clear_temp_videos,
     get_disk_summary,
@@ -52,6 +55,7 @@ from tiktok_service import (
     scan_profile_videos,
     validate_tiktok_profile_url,
 )
+from uploader import resolve_upload_backend
 from vnc_manager import VncBrowserSession
 
 logger = setup_logging()
@@ -133,6 +137,10 @@ def main_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("Ubah Caption", callback_data="act_caption"),
                 InlineKeyboardButton("Watermark", callback_data="act_watermark"),
+            ],
+            [
+                InlineKeyboardButton("Pipeline 3 Akun", callback_data="act_pipeline"),
+                InlineKeyboardButton("Status SQLite", callback_data="act_pstatus"),
             ],
             [
                 InlineKeyboardButton("Cek Layar Login", callback_data="act_cek"),
@@ -444,7 +452,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "<b>TikGram VPS Bot</b>\n"
         "Alur otomatis: Scan TikTok → Download 1 video → Upload IG (Playwright + Cookies) → Hapus video → Loop.\n\n"
         "Pilih tombol di bawah atau ketik perintah:\n"
-        "/vnc · /stopvnc · /login · /cek · /logout · /setcookies · /setprofile · /setcaption · /setwatermark · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
+        "/vnc · /stopvnc · /pipeline · /pstatus · /login · /cek · /logout · /setcookies · /setprofile · /setcaption · /setwatermark · /setdelay · /scan · /run · /stop · /report · /logs · /errors · /reset",
         reply_markup=main_keyboard(),
     )
 
@@ -775,6 +783,91 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await context.bot.send_message(chat_id, "Loop otomatis dimulai. Gunakan /report untuk memantau progres.")
 
 
+async def _run_pipeline_task(app: Application, chat_id: int) -> None:
+    runtime_info.update(
+        {
+            "running": True,
+            "phase": "pipeline_sqlite",
+            "current_index": 0,
+            "total_in_run": 0,
+            "current_video_id": None,
+            "session_success": 0,
+            "session_failed": 0,
+        }
+    )
+
+    async def notify(msg: str) -> None:
+        await send_status_message(app, chat_id, msg)
+
+    try:
+        res = await run_pipeline_once(
+            profile_urls=TIKTOK_PROFILE_URLS or None,
+            stop_event=stop_event,
+            notify=notify,
+        )
+        runtime_info["session_success"] = int(res.get("success", 0))
+        runtime_info["session_failed"] = int(res.get("failed", 0))
+    except Exception as exc:
+        logger.exception("Pipeline error: %s", exc)
+        await send_status_message(app, chat_id, f"Error pipeline: <code>{html.escape(str(exc)[:400])}</code>")
+    finally:
+        runtime_info["running"] = False
+        runtime_info["phase"] = "idle"
+        runtime_info["current_video_id"] = None
+        stop_event.clear()
+
+
+async def cmd_pipeline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global worker_task
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    chat_id = update.effective_chat.id
+    if runtime_info["running"]:
+        await context.bot.send_message(chat_id, "Pipeline/loop sedang berjalan. Gunakan /stop untuk menghentikan.")
+        return
+    if login_session is not None:
+        await context.bot.send_message(chat_id, "Sesi /login masih terbuka. Ketik /cancel dulu.")
+        return
+    if vnc_session is not None:
+        await context.bot.send_message(chat_id, "Sesi VNC masih aktif. Kirim /stopvnc dulu agar profil tersimpan.")
+        return
+    backend = resolve_upload_backend()
+    if backend == "playwright" and not has_saved_browser_profile() and not COOKIES_FILE.exists():
+        await context.bot.send_message(
+            chat_id,
+            "Belum ada sesi Instagram (Graph API juga belum diisi). Jalankan /vnc untuk login dulu.",
+        )
+        return
+    stop_event.clear()
+    worker_task = asyncio.create_task(_run_pipeline_task(context.application, chat_id))
+    await context.bot.send_message(
+        chat_id,
+        f"Pipeline multi-profil dimulai (uploader: {backend}). Gunakan /pstatus atau /stop.",
+    )
+
+
+async def cmd_pstatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        await reject_unauthorized(update)
+        return
+    store = PipelineStore()
+    summary = store.summary()
+    disk = get_disk_summary()
+    profiles = "\n".join(f"• {html.escape(u)}" for u in TIKTOK_PROFILE_URLS) or "(belum diisi)"
+    await update.effective_chat.send_message(
+        "<b>Status Pipeline SQLite</b>\n"
+        f"Uploader aktif: <code>{html.escape(resolve_upload_backend())}</code>\n"
+        f"Status runner: <b>{'Berjalan' if runtime_info['running'] else 'Berhenti'}</b>\n"
+        f"Total DB: <b>{summary['total']}</b>\n"
+        f"Pending: <b>{summary['pending']}</b> | Downloaded: <b>{summary['downloaded']}</b>\n"
+        f"Uploaded: <b>{summary['uploaded']}</b> | Failed (retry): <b>{summary['failed']}</b>\n"
+        f"Disk VPS: <b>{disk['free_gb']} GB</b> / {disk['total_gb']} GB (temp: {disk['temp_mb']} MB)\n\n"
+        f"<b>Profil TikTok:</b>\n{profiles}",
+        parse_mode="HTML",
+    )
+
+
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         await reject_unauthorized(update)
@@ -878,6 +971,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await cmd_scan(update, context)
     elif action == "act_run":
         await cmd_run(update, context)
+    elif action == "act_pipeline":
+        await cmd_pipeline(update, context)
+    elif action == "act_pstatus":
+        await cmd_pstatus(update, context)
     elif action == "act_stop":
         await cmd_stop(update, context)
     elif action == "act_report":
@@ -1028,6 +1125,8 @@ def main() -> None:
     app.add_handler(CommandHandler("setdelay", cmd_setdelay))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("run", cmd_run))
+    app.add_handler(CommandHandler("pipeline", cmd_pipeline))
+    app.add_handler(CommandHandler("pstatus", cmd_pstatus))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("logs", cmd_logs))

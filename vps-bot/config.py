@@ -17,6 +17,7 @@ for folder in (DATA_DIR, TEMP_DIR, LOGS_DIR):
 COOKIES_FILE = DATA_DIR / "ig_cookies.json"
 PROFILE_DIR = DATA_DIR / "ig_profile"
 STATE_FILE = DATA_DIR / "state.json"
+SQLITE_DB_FILE = DATA_DIR / "pipeline.db"
 BOT_LOG_FILE = LOGS_DIR / "bot.log"
 ERROR_LOG_FILE = LOGS_DIR / "errors.log"
 ERROR_SCREENSHOT_FILE = LOGS_DIR / "last_error.png"
@@ -55,24 +56,59 @@ def _parse_admin_ids(raw: str) -> set[int]:
     return ids
 
 
+def _parse_profile_urls(raw_multi: str, raw_single: str) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for chunk in raw_multi.replace("\n", ",").split(","):
+        item = chunk.strip()
+        if item and item not in seen:
+            urls.append(item)
+            seen.add(item)
+    single = raw_single.strip()
+    if single and single not in seen:
+        urls.append(single)
+    return urls
+
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_ADMIN_IDS = _parse_admin_ids(os.getenv("ALLOWED_ADMIN_IDS", ""))
 DEFAULT_TIKTOK_PROFILE = os.getenv("TIKTOK_PROFILE_URL", "").strip()
+TIKTOK_PROFILE_URLS = _parse_profile_urls(
+    os.getenv("TIKTOK_PROFILE_URLS", ""),
+    DEFAULT_TIKTOK_PROFILE,
+)
 DEFAULT_CAPTION = os.getenv("DEFAULT_CAPTION", "#fyp #viral #hijab").strip() or "#fyp #viral #hijab"
 
+# Downloader & processing
+DOWNLOAD_BACKEND = os.getenv("DOWNLOAD_BACKEND", "yt_dlp").strip().lower() or "yt_dlp"
+MAX_SCAN_PER_PROFILE = _parse_int("MAX_SCAN_PER_PROFILE", 30, 1, 500)
+FFMPEG_NORMALIZE_9_16 = _parse_bool("FFMPEG_NORMALIZE_9_16", False)
 WATERMARK_ENABLED = _parse_bool("WATERMARK_ENABLED", True)
 WATERMARK_TEXT = os.getenv("WATERMARK_TEXT", "tele@cari_pcr_online").strip()
 WATERMARK_OPACITY = _parse_float("WATERMARK_OPACITY", 0.30, 0.05, 1.0)
 
-DELAY_SECONDS = _parse_int("DELAY_SECONDS", 60, 10, 3600)
-MAX_RETRIES = _parse_int("MAX_RETRIES", 2, 1, 5)
+# Rate limit, retry, & cleanup
+DELAY_SECONDS = _parse_int("DELAY_SECONDS", 20, 5, 3600)
+PIPELINE_POLL_INTERVAL = _parse_int("PIPELINE_POLL_INTERVAL", 900, 60, 86400)
+MAX_RETRIES = _parse_int("MAX_RETRIES", 3, 1, 6)
+RETRY_BACKOFF_BASE = _parse_float("RETRY_BACKOFF_BASE", 5.0, 1.0, 60.0)
 MAX_VIDEOS_PER_RUN = _parse_int("MAX_VIDEOS_PER_RUN", 0, 0, 1000)
+AUTO_DELETE_AFTER_UPLOAD = _parse_bool("AUTO_DELETE_AFTER_UPLOAD", True)
+SKIP_EXISTING = _parse_bool("SKIP_EXISTING", True)
+
+# Uploader Instagram (graph_api | playwright | auto)
+UPLOAD_BACKEND = os.getenv("UPLOAD_BACKEND", "auto").strip().lower() or "auto"
+UPLOAD_MODE = os.getenv("UPLOAD_MODE", "reels_or_post").strip()
+IG_GRAPH_API_VERSION = os.getenv("IG_GRAPH_API_VERSION", "v21.0").strip() or "v21.0"
+IG_GRAPH_ACCESS_TOKEN = os.getenv("IG_GRAPH_ACCESS_TOKEN", "").strip()
+IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
+IG_GRAPH_BASE_URL = os.getenv("IG_GRAPH_BASE_URL", "https://graph.facebook.com").strip().rstrip("/")
+PUBLIC_VIDEO_BASE_URL = os.getenv("PUBLIC_VIDEO_BASE_URL", "").strip().rstrip("/")
+
+# Browser Playwright / sesi VNC
 HEADLESS = _parse_bool("HEADLESS", True)
 USE_PERSISTENT_PROFILE = _parse_bool("USE_PERSISTENT_PROFILE", True)
-AUTO_DELETE_AFTER_UPLOAD = _parse_bool("AUTO_DELETE_AFTER_UPLOAD", True)
-UPLOAD_MODE = os.getenv("UPLOAD_MODE", "reels_or_post").strip()
 SEND_ERROR_SCREENSHOT = _parse_bool("SEND_ERROR_SCREENSHOT", True)
-SKIP_EXISTING = _parse_bool("SKIP_EXISTING", True)
 
 # Konfigurasi noVNC browser login (/vnc)
 VNC_BIND_HOST = os.getenv("VNC_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
