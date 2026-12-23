@@ -682,7 +682,7 @@ class VncBrowserSession:
                 context_kwargs["device_scale_factor"] = 1
                 browser_args.extend([
                     "--kiosk",
-                    "--app=https://www.instagram.com/accounts/login/",
+                    "--app=about:blank",
                 ])
             else:
                 browser_args.append("--start-maximized")
@@ -691,11 +691,27 @@ class VncBrowserSession:
             self._page = (
                 self._context.pages[0] if self._context.pages else await self._context.new_page()
             )
-            if "instagram.com" not in (self._page.url or ""):
-                await self._page.goto(
-                    "https://www.instagram.com/accounts/login/",
-                    wait_until="domcontentloaded",
-                    timeout=60000,
+            # Coba beranda instagram.com dulu (lebih jarang kena HTTP 4xx/429 dibanding /accounts/login/ langsung).
+            # Jangan batalkan sesi VNC hanya karena status HTTP non-2xx agar admin tetap bisa cek/login manual.
+            nav_targets = (
+                ("https://www.instagram.com/", "domcontentloaded"),
+                ("https://www.instagram.com/accounts/login/", "commit"),
+            )
+            nav_ok = False
+            last_nav_err: Exception | None = None
+            for target_url, wait_state in nav_targets:
+                try:
+                    await self._page.goto(target_url, wait_until=wait_state, timeout=45000)
+                    nav_ok = True
+                    break
+                except Exception as exc:
+                    last_nav_err = exc
+                    logger.warning("Navigasi awal VNC ke %s gagal (%s), mencoba fallback...", target_url, exc)
+                    await asyncio.sleep(1.5)
+            if not nav_ok and last_nav_err is not None:
+                logger.warning(
+                    "Instagram mengembalikan error HTTP saat dibuka (%s). Sesi VNC tetap dibuka agar bisa dicek manual.",
+                    last_nav_err,
                 )
 
             # 6. Gunakan HTTPS Cloudflare Quick Tunnel otomatis jika cloudflared terpasang
