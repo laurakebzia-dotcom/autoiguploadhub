@@ -18,7 +18,16 @@ const FORBIDDEN_PATTERNS = [
 ];
 
 const STATIC_IMPORT_RE = /(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
-const MAX_CODE_BYTES = 50_000;
+const MAX_CODE_BYTES = 100_000;
+
+export function detectStandaloneRoot(code) {
+  return /\bregisterRoot\s*\(/.test(String(code || ''));
+}
+
+export function extractCompositionId(code) {
+  const match = String(code || '').match(/<Composition\b[\s\S]*?\bid\s*=\s*['"]([A-Za-z0-9_-]+)['"]/);
+  return match ? match[1] : null;
+}
 
 export function extractCodeFromTelegramMessage(rawText) {
   const text = String(rawText || '').trim();
@@ -36,7 +45,7 @@ export function validateAnimationCode(rawCode, options = {}) {
   const warnings = [];
 
   if (!code) {
-    return { ok: false, errors: ['Kode animasi kosong.'], warnings, imports: [] };
+    return { ok: false, errors: ['Kode animasi kosong.'], warnings, imports: [], mode: 'component' };
   }
 
   const byteLength = Buffer.byteLength(code, 'utf8');
@@ -63,11 +72,19 @@ export function validateAnimationCode(rawCode, options = {}) {
     }
   }
 
-  if (!/export\s+(default\s+)?(function|const|class)\s+UserAnimation\b/.test(code) &&
-      !/export\s+default\b/.test(code)) {
+  const hasUserAnimExport =
+    /export\s+(default\s+)?(function|const|class)\s+UserAnimation\b/.test(code) ||
+    /export\s+default\b/.test(code);
+  const isStandaloneRoot = detectStandaloneRoot(code);
+
+  if (!hasUserAnimExport && !isStandaloneRoot) {
     errors.push(
-      'Komponen harus mengekspor default atau bernama UserAnimation (contoh: export const UserAnimation: React.FC = () => { ... }).'
+      'Komponen harus mengekspor default / bernama UserAnimation, atau memanggil registerRoot(...) dengan <Composition>.'
     );
+  }
+
+  if (isStandaloneRoot && !/\bComposition\b/.test(code)) {
+    warnings.push('registerRoot() terdeteksi, pastikan file mendefinisikan <Composition>.');
   }
 
   if (!/\b(AbsoluteFill|useCurrentFrame|Sequence)\b/.test(code)) {
@@ -81,6 +98,8 @@ export function validateAnimationCode(rawCode, options = {}) {
     errors,
     warnings,
     imports,
+    mode: isStandaloneRoot ? 'standalone' : 'component',
+    compositionId: isStandaloneRoot ? extractCompositionId(code) : 'TelegramAnim',
     stats: {
       bytes: byteLength,
       lines: code.split(/\r?\n/).length,
@@ -92,7 +111,7 @@ export function clampCompositionSpec(input = {}, envLimits = {}) {
   const maxWidth = Number(envLimits.maxWidth) || 1920;
   const maxHeight = Number(envLimits.maxHeight) || 1920;
   const maxFps = Number(envLimits.maxFps) || 60;
-  const maxFrames = Number(envLimits.maxFrames) || 600;
+  const maxFrames = Number(envLimits.maxFrames) || 3600;
 
   const even = (n) => (n % 2 === 0 ? n : n - 1);
   const clamp = (val, min, max, fallback) => {

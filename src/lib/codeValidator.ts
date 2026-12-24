@@ -43,8 +43,8 @@ export function validateRemotionCode(rawCode: string): ValidationResult {
   }
 
   const bytes = new TextEncoder().encode(code).length;
-  if (bytes > 50_000) {
-    errors.push(`Ukuran kode terlalu besar (${bytes} byte, maks 50000 byte).`);
+  if (bytes > 100_000) {
+    errors.push(`Ukuran kode terlalu besar (${bytes} byte, maks 100000 byte).`);
   }
 
   STATIC_IMPORT_RE.lastIndex = 0;
@@ -63,11 +63,19 @@ export function validateRemotionCode(rawCode: string): ValidationResult {
     }
   }
 
-  if (
-    !/export\s+(default\s+)?(function|const|class)\s+UserAnimation\b/.test(code) &&
-    !/export\s+default\b/.test(code)
-  ) {
-    errors.push('Komponen harus mengekspor default atau bernama UserAnimation.');
+  const hasUserAnimExport =
+    /export\s+(default\s+)?(function|const|class)\s+UserAnimation\b/.test(code) ||
+    /export\s+default\b/.test(code);
+  const isStandaloneRoot = /\bregisterRoot\s*\(/.test(code);
+
+  if (!hasUserAnimExport && !isStandaloneRoot) {
+    errors.push(
+      'Komponen harus mengekspor default / bernama UserAnimation, atau memanggil registerRoot(...) dengan <Composition>.'
+    );
+  }
+
+  if (isStandaloneRoot && !/\bComposition\b/.test(code)) {
+    warnings.push('registerRoot() terdeteksi, pastikan file mendefinisikan <Composition>.');
   }
 
   if (!/\b(AbsoluteFill|useCurrentFrame|Sequence)\b/.test(code)) {

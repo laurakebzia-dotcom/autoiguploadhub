@@ -25,9 +25,9 @@ const ENV_LIMITS = {
   maxWidth: Number(process.env.MAX_WIDTH) || 1920,
   maxHeight: Number(process.env.MAX_HEIGHT) || 1920,
   maxFps: Number(process.env.MAX_FPS) || 60,
-  maxFrames: Number(process.env.MAX_DURATION_FRAMES) || 600,
+  maxFrames: Number(process.env.MAX_DURATION_FRAMES) || 3600,
 };
-const RENDER_TIMEOUT_MS = Number(process.env.RENDER_TIMEOUT_MS) || 180_000;
+const RENDER_TIMEOUT_MS = Number(process.env.RENDER_TIMEOUT_MS) || 600_000;
 
 const STARTER_TEMPLATE = `import React from 'react';
 import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
@@ -84,19 +84,21 @@ async function processQueue(bot) {
   let statusMsg = null;
   let rendered = null;
   try {
-    statusMsg = await bot.telegram.sendMessage(
-      job.chatId,
-      `Memproses animasi Remotion (${job.spec.width}x${job.spec.height} @ ${job.spec.fps}fps, ${job.spec.durationInFrames} frame)...`
-    );
+    const startText = job.isStandalone
+      ? `Memproses file Remotion mandiri${job.compositionId ? ` (${job.compositionId})` : ''}...`
+      : `Memproses animasi Remotion (${job.spec.width}x${job.spec.height} @ ${job.spec.fps}fps, ${job.spec.durationInFrames} frame)...`;
+    statusMsg = await bot.telegram.sendMessage(job.chatId, startText);
 
-    const updateProgress = async ({ stage, progress }) => {
+    const updateProgress = async ({ stage, progress, spec }) => {
       if (!statusMsg) return;
       const label =
         stage === 'bundling'
           ? 'Bundling proyek Remotion'
           : stage === 'selecting'
             ? 'Menyiapkan komposisi'
-            : 'Merender frame ke MP4';
+            : spec
+              ? `Merender ${spec.id || 'video'} (${spec.width}x${spec.height} @ ${spec.fps}fps, ${spec.durationInFrames} frame)`
+              : 'Merender frame ke MP4';
       await bot.telegram
         .editMessageText(
           job.chatId,
@@ -171,6 +173,8 @@ async function enqueueRender(ctx, rawCode) {
     userId: ctx.from.id,
     code,
     spec,
+    isStandalone: validation.mode === 'standalone',
+    compositionId: validation.compositionId || null,
   });
 
   const pos = queue.length + (activeJob ? 1 : 0);
@@ -258,8 +262,8 @@ bot.on('document', async (ctx) => {
     await ctx.reply('Kirim file animasi berformat .tsx, .ts, .jsx, atau .js.');
     return;
   }
-  if (doc.file_size && doc.file_size > 60_000) {
-    await ctx.reply('Ukuran file terlalu besar (maksimal 60 KB).');
+  if (doc.file_size && doc.file_size > 110_000) {
+    await ctx.reply('Ukuran file terlalu besar (maksimal 110 KB).');
     return;
   }
   const link = await ctx.telegram.getFileLink(doc.file_id);

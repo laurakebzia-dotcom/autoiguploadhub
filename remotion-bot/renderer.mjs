@@ -3,8 +3,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { bundle } from '@remotion/bundler';
-import { renderMedia, selectComposition } from '@remotion/renderer';
-import { clampCompositionSpec, validateAnimationCode } from './validator.mjs';
+import { getCompositions, renderMedia, selectComposition } from '@remotion/renderer';
+import {
+  clampCompositionSpec,
+  detectStandaloneRoot,
+  extractCompositionId,
+  validateAnimationCode,
+} from './validator.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -61,13 +66,18 @@ export async function renderRemotionAnimation({
   code,
   spec: rawSpec,
   envLimits = {},
-  timeoutMs = 180_000,
+  timeoutMs = 600_000,
   onProgress,
 }) {
   const validation = validateAnimationCode(code);
   if (!validation.ok) {
     throw new Error(`Validasi gagal: ${validation.errors.join(' | ')}`);
   }
+
+  const isStandalone = detectStandaloneRoot(code);
+  const maxFrames = Number(envLimits.maxFrames) || 3600;
+  const maxWidth = Number(envLimits.maxWidth) || 1920;
+  const maxHeight = Number(envLimits.maxHeight) || 1920;
 
   const spec = clampCompositionSpec(rawSpec, envLimits);
   const jobId = crypto.randomUUID();
@@ -76,13 +86,21 @@ export async function renderRemotionAnimation({
   const outputPath = path.join(jobDir, 'output.mp4');
 
   await fs.mkdir(srcDir, { recursive: true });
-  await fs.writeFile(path.join(srcDir, 'index.ts'), ENTRY_FILE, 'utf8');
-  await fs.writeFile(path.join(srcDir, 'Root.tsx'), buildRootFile(spec), 'utf8');
-  await fs.writeFile(
-    path.join(srcDir, 'UserAnimation.tsx'),
-    normalizeUserModule(code),
-    'utf8'
-  );
+  let entryPoint;
+  if (isStandalone) {
+    // File mandiri sudah memanggil registerRoot() dan <Composition>, jalankan langsung sebagai entry TSX
+    entryPoint = path.join(srcDir, 'index.tsx');
+    await fs.writeFile(entryPoint, code, 'utf8');
+  } else {
+    entryPoint = path.join(srcDir, 'index.ts');
+    await fs.writeFile(entryPoint, ENTRY_FILE, 'utf8');
+    await fs.writeFile(path.join(srcDir, 'Root.tsx'), buildRootFile(spec), 'utf8');
+    await fs.writeFile(
+      path.join(srcDir, 'UserAnimation.tsx'),
+      normalizeUserModule(code),
+      'utf8'
+    );
+  }
 
   const startedAt = Date.now();
   const timeoutPromise = new Promise((_, reject) => {
@@ -96,16 +114,49 @@ export async function renderRemotionAnimation({
     if (onProgress) await onProgress({ stage: 'bundling', progress: 5 });
 
     const serveUrl = await bundle({
-      entryPoint: path.join(srcDir, 'index.ts'),
+      entryPoint,
       outDir: path.join(jobDir, 'bundle'),
     });
 
     if (onProgress) await onProgress({ stage: 'selecting', progress: 20 });
 
-    const composition = await selectComposition({
-      serveUrl,
-      id: 'TelegramAnim',
-    });
+    let composition;
+    if (isStandalone) {
+      const detectedId = extractCompositionId(code);
+      if (detectedId) {
+        composition = await selectComposition({ serveUrl, id: detectedId });
+      } else {
+        const list = await getCompositions(serveUrl);
+        if (!list.length) {
+          throw new Error('Tidak ditemukan <Composition> di dalam file registerRoot().');
+        }
+        composition = list[0];
+      }
+
+      if (composition.durationInFrames > maxFrames) {
+        throw new Error(
+          `Durasi komposisi "${composition.id}" terlalu panjang (${composition.durationInFrames} frame, batas MAX_DURATION_FRAMES=${maxFrames}).`
+        );
+      }
+      if (composition.width > maxWidth || composition.height > maxHeight) {
+        throw new Error(
+          `Resolusi komposisi "${composition.id}" terlalu besar (${composition.width}x${composition.height}, maks ${maxWidth}x${maxHeight}).`
+        );
+      }
+    } else {
+      composition = await selectComposition({
+        serveUrl,
+        id: 'TelegramAnim',
+      });
+    }
+
+    const actualSpec = {
+      id: composition.id,
+      width: composition.width,
+      height: composition.height,
+      fps: composition.fps,
+      durationInFrames: composition.durationInFrames,
+    };
 
     let lastReported = -1;
     await renderMedia({
@@ -119,7 +170,11 @@ export async function renderRemotionAnimation({
         const pct = Math.min(99, Math.max(20, Math.round(20 + progress * 79)));
         if (onProgress && pct >= lastReported + 15) {
           lastReported = pct;
-          await onProgress({ stage: 'rendering', progress: pct });
+          await onProgress({
+            stage: 'rendering',
+            progress: pct,
+            spec: actualSpec,
+          });
         }
       },
     });
@@ -133,7 +188,7 @@ export async function renderRemotionAnimation({
       jobId,
       jobDir,
       outputPath,
-      spec,
+      spec: actualSpec,
       sizeBytes: stat.size,
       durationMs: Date.now() - startedAt,
     };
