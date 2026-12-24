@@ -1,0 +1,29 @@
+{
+  "name": "remotion-telegram-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Bot Telegram yang terhubung ke Remotion v4 untuk merender kode animasi TSX menjadi video MP4",
+  "scripts": {
+    "start": "node bot.mjs",
+    "studio": "remotion studio src/index.ts",
+    "render:test": "node -e \"import('./renderer.mjs').then(m => console.log('Renderer ready:', Object.keys(m)))\""
+  },
+  "dependencies": {
+    "@remotion/bundler": "4.0.290",
+    "@remotion/cli": "4.0.290",
+    "@remotion/renderer": "4.0.290",
+    "dotenv": "^16.4.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "4.0.290",
+    "telegraf": "^4.16.3"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  }
+}

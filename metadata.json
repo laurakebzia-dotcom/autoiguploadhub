@@ -1,6 +1,6 @@
 {
-  "name": "TikGram VPS Bot",
-  "description": "Konfigurasi, simulator kontrol Telegram, dan generator paket bot VPS otomatis TikTok ke Instagram dengan Playwright Chromium dan login cookies.",
+  "name": "Remotion Telegram Studio",
+  "description": "Studio dan paket bot Telegram terhubung ke Remotion v4: tulis kode animasi TSX di Telegram, validasi aman, render video di Remotion, lalu kirim hasilnya kembali ke Telegram.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
